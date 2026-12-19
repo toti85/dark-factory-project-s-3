@@ -1,6 +1,7 @@
 # Exposure — stage 2
 
-An HTTP service written in Go with no third-party dependencies. The image build compiles the
+An HTTP service written in Go with no third-party dependencies. `GET /dashboard` serves the
+operations dashboard (open http://localhost:8080/dashboard and enter the ops token). The image build compiles the
 binary and runs the unit tests. The running service needs no network.
 
 ## Build and start
