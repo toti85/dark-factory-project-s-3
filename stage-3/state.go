@@ -114,8 +114,8 @@ func (s *State) settle() {
 	for _, d := range s.unsettled {
 		m := s.exposures[d.ID]
 		open := make([]openRef, 0, len(m))
-		for _, e := range m {
-			open = append(open, openRef{adv: s.advs[e.Adv].Index, opened: e.Opened})
+		for i, e := range m {
+			open = append(open, openRef{adv: i, opened: e.Opened})
 		}
 		d.History[len(d.History)-1].Open = open
 		d.unsettled = false
@@ -227,12 +227,12 @@ type State struct {
 	releases   map[Pkg][]Release // sorted ascending; no two are the same version
 	advs       map[string]*Advisory
 	advsByPkg  map[Pkg][]*Advisory
-	exposures  map[string]map[string]Exposure // deployment -> advisory -> open exposure
-	advList    []*Advisory                    // advisories in publication order
-	unsettled  []*Deployment                  // deployments whose latest entry awaits settle
-	contains   map[*versionKey]containsMemo   // see containing
-	scanMark   int                            // see applyScan
-	byText     map[Pkg]map[string]int         // package -> release text -> position
+	exposures  map[string]map[int32]Exposure // deployment -> advisory index -> open exposure
+	advList    []*Advisory                   // advisories in publication order
+	unsettled  []*Deployment                 // deployments whose latest entry awaits settle
+	contains   map[*versionKey]containsMemo  // see containing
+	scanMark   int                           // see applyScan
+	byText     map[Pkg]map[string]int        // package -> release text -> position
 	plans      map[int64][]Upgrade
 	highestDay int64
 	idem       map[string]map[string]*Stored // caller -> key -> response
@@ -262,7 +262,7 @@ func newState(base *ResetBody) *State {
 		releases:  map[Pkg][]Release{},
 		advs:      map[string]*Advisory{},
 		advsByPkg: map[Pkg][]*Advisory{},
-		exposures: map[string]map[string]Exposure{},
+		exposures: map[string]map[int32]Exposure{},
 		contains:  map[*versionKey]containsMemo{},
 		byText:    map[Pkg]map[string]int{},
 		mode:      modeStage3,
@@ -344,11 +344,10 @@ func (s *State) release(p Pkg, v Version) *Release {
 func (s *State) openExposure(dep string, a *Advisory, day int64) {
 	m := s.exposures[dep]
 	if m == nil {
-		m = map[string]Exposure{}
+		m = map[int32]Exposure{}
 		s.exposures[dep] = m
 	}
-	e := Exposure{Dep: dep, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
-	m[a.ID] = e
+	m[a.Index] = Exposure{Dep: dep, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
 }
 
 func (s *State) addAdvisory(a *Advisory) {
@@ -366,9 +365,16 @@ func (s *State) addAdvisory(a *Advisory) {
 }
 
 // applyScan replaces what d runs and opens or closes its exposures (§1 rules 1 and 2).
-func (s *State) applyScan(d *Deployment, run map[Pkg]Version, day int64) {
+func (s *State) applyScan(d *Deployment, run map[Pkg]Version, order []Pkg, day int64) {
 	d.Run = run
-	d.RunList = newRunList(run)
+	if order != nil && len(order) == len(run) {
+		d.RunList = make(runList, len(order))
+		for i, p := range order {
+			d.RunList[i] = runned{p, run[p]}
+		}
+	} else {
+		d.RunList = newRunList(run)
+	}
 	d.LastScan = &day
 	defer s.record(d, day, true)
 	// Packages are distinct and an advisory names one package, so no advisory repeats.
@@ -378,19 +384,19 @@ func (s *State) applyScan(d *Deployment, run map[Pkg]Version, day int64) {
 	}
 	m := s.exposures[d.ID]
 	if m == nil {
-		m = make(map[string]Exposure, len(holds))
+		m = make(map[int32]Exposure, len(holds))
 		s.exposures[d.ID] = m
 	}
 	s.scanMark++
 	for _, a := range holds {
 		a.mark = s.scanMark
-		if _, held := m[a.ID]; !held {
-			m[a.ID] = Exposure{Dep: d.ID, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
+		if _, held := m[a.Index]; !held {
+			m[a.Index] = Exposure{Dep: d.ID, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
 		} // an exposure that still holds stays the same exposure
 	}
-	for id := range m {
-		if s.advs[id].mark != s.scanMark {
-			delete(m, id)
+	for i := range m {
+		if s.advList[i].mark != s.scanMark {
+			delete(m, i)
 		}
 	}
 }

@@ -30,7 +30,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	open := s.exposures[d.ID]
 	closable := 0
 	for _, a := range s.advsByPkg[p] {
-		if _, isOpen := open[a.ID]; isOpen {
+		if _, isOpen := open[a.Index]; isOpen {
 			closable++
 		}
 	}
@@ -49,7 +49,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	var closedAll int64
 	for ai, a := range s.advsByPkg[p] {
 		var w int64
-		e, isOpen := open[a.ID]
+		e, isOpen := open[a.Index]
 		if isOpen {
 			w = s.weight(&e, day)
 			closedAll += w

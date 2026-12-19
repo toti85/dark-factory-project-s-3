@@ -57,21 +57,19 @@ func (v *fleetView) deployment(d *Deployment) DeploymentAt {
 	return d.at(v.day)
 }
 
-// open lists the deployment's exposures open at the end of the day, unordered.
-func (v *fleetView) open(depID string) []*Exposure {
-	var out []*Exposure
+// eachOpen calls f for each of the deployment's exposures open at the end of the day, in
+// no particular order, without allocating per exposure.
+func (v *fleetView) eachOpen(depID string, f func(a *Advisory, opened, fixBy int64)) {
 	if v.current {
-		for _, e := range v.s.exposures[depID] {
-			e := e
-			out = append(out, &e)
+		for i, e := range v.s.exposures[depID] {
+			f(v.s.advList[i], e.Opened, e.FixBy)
 		}
-		return out
+		return
 	}
 	for _, o := range v.s.deps[depID].at(v.day).Open {
 		a := v.s.advList[o.adv]
-		out = append(out, &Exposure{Dep: depID, Adv: a.ID, Opened: o.opened, FixBy: o.opened + fixByDelta(a.Sev)})
+		f(a, o.opened, o.opened+fixByDelta(a.Sev))
 	}
-	return out
 }
 
 // requiredBy maps each package the run requires, among packages it runs, to its requirers.
@@ -122,7 +120,7 @@ func via(run runList, requiredBy map[Pkg][]Pkg, x Pkg) []string {
 	return out
 }
 
-func (v *fleetView) exposureJSON(e *Exposure) exposureView {
+func (v *fleetView) exposureJSON(e Exposure) exposureView {
 	s := v.s
 	a := s.advs[e.Adv]
 	d := s.deps[e.Dep]
@@ -142,9 +140,9 @@ func (v *fleetView) exposureJSON(e *Exposure) exposureView {
 // accepts and advisories keepAdv accepts. It walks deployments in order and sorts only
 // the deployments it reaches, so a page costs O(deployments + page).
 func (v *fleetView) page(keep func(d *Deployment) bool, keepAdv func(a *Advisory) bool,
-	afterDep, afterAdv string, hasAfter bool, limit int) ([]*Exposure, bool) {
+	afterDep, afterAdv string, hasAfter bool, limit int) ([]Exposure, bool) {
 	s := v.s
-	page := make([]*Exposure, 0, limit)
+	page := make([]Exposure, 0, limit)
 	first := 0
 	if hasAfter {
 		first = sort.SearchStrings(s.depOrder, afterDep)
@@ -153,12 +151,12 @@ func (v *fleetView) page(keep func(d *Deployment) bool, keepAdv func(a *Advisory
 		if !keep(s.deps[depID]) {
 			continue
 		}
-		var exps []*Exposure
-		for _, e := range v.open(depID) {
-			if (!hasAfter || depID > afterDep || e.Adv > afterAdv) && keepAdv(s.advs[e.Adv]) {
-				exps = append(exps, e)
+		var exps []Exposure
+		v.eachOpen(depID, func(a *Advisory, opened, fixBy int64) {
+			if (!hasAfter || depID > afterDep || a.ID > afterAdv) && keepAdv(a) {
+				exps = append(exps, Exposure{Dep: depID, Adv: a.ID, Opened: opened, FixBy: fixBy})
 			}
-		}
+		})
 		sort.Slice(exps, func(i, j int) bool { return exps[i].Adv < exps[j].Adv })
 		for _, e := range exps {
 			if len(page) == limit {
@@ -177,20 +175,19 @@ func (v *fleetView) summary() map[string]interface{} {
 	for _, depID := range s.depOrder {
 		d := s.deps[depID]
 		crit := v.deployment(d).Crit
-		for _, e := range v.open(depID) {
-			a := s.advs[e.Adv]
+		v.eachOpen(depID, func(a *Advisory, _, fixBy int64) {
 			open++
 			w := crit * a.Sev
 			if a.exploitedBy(v.day) {
 				exploited++
 				w *= 10
 			}
-			if v.day > e.FixBy {
+			if v.day > fixBy {
 				overdue++
 				w *= 5
 			}
 			risk += w
-		}
+		})
 	}
 	return map[string]interface{}{"day": v.day, "open_exposures": open,
 		"overdue": overdue, "exploited_open": exploited, "risk": risk}

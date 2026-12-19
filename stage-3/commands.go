@@ -250,8 +250,9 @@ func (c *exploitedCmd) apply(s *State) (int, interface{}) {
 
 type scanCmd struct {
 	dayOf
-	dep string
-	run map[Pkg]Version
+	dep   string
+	run   map[Pkg]Version
+	order []Pkg // the packages in package order, when known (journaled scans)
 }
 
 func parseScan(dep string, raw []byte) (cmd Command, err error) {
@@ -300,7 +301,7 @@ func (c *scanCmd) apply(s *State) (int, interface{}) {
 		run[p] = Version{Eco: v.Eco, Text: v.Text, versionKey: rel.V.versionKey}
 	}
 	d := s.deps[c.dep]
-	s.applyScan(d, run, c.day)
+	s.applyScan(d, run, c.order, c.day)
 	if s.replaying {
 		return 200, nil // the answer is rendered again from the history when repeated
 	}
@@ -570,7 +571,8 @@ func decodeScan(dep, text string) (Command, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &scanCmd{dep: dep, run: make(map[Pkg]Version, len(lines)-1), dayOf: dayOf{day}}
+	c := &scanCmd{dep: dep, run: make(map[Pkg]Version, len(lines)-1), dayOf: dayOf{day},
+		order: make([]Pkg, 0, len(lines)-1)}
 	for _, line := range lines[1:] {
 		f := strings.Split(line, "\t")
 		if len(f) != 3 || !validEcosystem(f[0]) {
@@ -578,6 +580,7 @@ func decodeScan(dep, text string) (Command, error) {
 		}
 		// Parsed only if no release is written the same way (see scanCmd.apply).
 		c.run[Pkg{f[0], f[1]}] = Version{Eco: f[0], Text: f[2]}
+		c.order = append(c.order, Pkg{f[0], f[1]}) // encodeScan wrote them in package order
 	}
 	return c, nil
 }

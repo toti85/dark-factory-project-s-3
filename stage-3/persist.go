@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 )
 
@@ -187,26 +188,95 @@ func decodeStrict(raw []byte, v interface{}) error {
 
 var errNotOurs = errors.New("not an intact export document")
 
+// docFormat reads the top-level "format" of a document without decoding the rest.
+func docFormat(raw []byte) (string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return "", errNotOurs
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		if key == "format" {
+			var f string
+			if err := dec.Decode(&f); err != nil {
+				return "", err
+			}
+			return f, nil
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return "", err
+		}
+	}
+	return "", errNotOurs
+}
+
+// parseOwnDoc reads this service's export. Its log is most of it: the entries are decoded,
+// and their lines worked out, in parallel.
+func parseOwnDoc(raw []byte) (*Doc, error) {
+	var shell struct {
+		Format   string            `json:"format"`
+		Base     json.RawMessage   `json:"base"`
+		Stage1   []Entry           `json:"stage1"`
+		Stage2   []Entry           `json:"stage2"`
+		Log      []json.RawMessage `json:"log"`
+		Checksum string            `json:"checksum"`
+	}
+	if decodeStrict(raw, &shell) != nil || shell.Base == nil || shell.Stage1 == nil || shell.Stage2 == nil || shell.Log == nil {
+		return nil, errNotOurs
+	}
+	n := len(shell.Log)
+	d := &Doc{Format: shell.Format, Base: shell.Base, Stage1: shell.Stage1, Stage2: shell.Stage2,
+		Log: make([]Entry, n), Checksum: shell.Checksum, lines: make([][]byte, n)}
+	hashed := make([][]byte, n)
+	failed := make([]bool, n)
+	workers := runtime.NumCPU()
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < n; i += workers {
+				if decodeStrict(shell.Log[i], &d.Log[i]) != nil {
+					failed[i] = true
+					continue
+				}
+				d.lines[i] = entryLine(d.Log[i])
+				if d.Log[i].Body != nil {
+					hashed[i] = hashLine(d.Log[i])
+				} else {
+					hashed[i] = d.lines[i]
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	h := docHash(d.Base, d.Stage1, d.Stage2)
+	for i := range hashed {
+		if failed[i] {
+			return nil, errNotOurs
+		}
+		addLine(h, hashed[i])
+	}
+	if hex.EncodeToString(h.Sum(nil)) != d.Checksum {
+		return nil, errNotOurs
+	}
+	d.sum = h
+	return d, nil
+}
+
 // parseDoc accepts only a document this service, the stage-2 or the stage-1 service produced.
 func parseDoc(raw []byte) (*Doc, error) {
-	var probe struct {
-		Format string `json:"format"`
-	}
-	if err := json.Unmarshal(raw, &probe); err != nil {
+	format, err := docFormat(raw)
+	if err != nil {
 		return nil, err
 	}
-	switch probe.Format {
+	switch format {
 	case exportFormat:
-		var d Doc
-		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Stage1 == nil || d.Stage2 == nil || d.Log == nil {
-			return nil, errNotOurs
-		}
-		sum, lines, running := docChecksumLines(d.Base, d.Stage1, d.Stage2, d.Log)
-		if d.Checksum != sum {
-			return nil, errNotOurs
-		}
-		d.lines, d.sum = lines, running
-		return &d, nil
+		return parseOwnDoc(raw)
 	case stage2Format:
 		var d stage2Doc
 		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Legacy == nil || d.Log == nil ||

@@ -29,6 +29,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("restore state: %v", err)
 	}
+	doc, journal = nil, nil
+	debug.FreeOSMemory() // what the rebuild used and no longer needs
 	httpServer := &http.Server{
 		Addr:              ":" + port,
 		Handler:           srv,

@@ -62,7 +62,7 @@ func randomFleet(rng *rand.Rand, deps, pkgs, rels, advs int) *State {
 				run[p] = rel[rng.Intn(len(rel))].V
 			}
 		}
-		s.applyScan(d, run, 0)
+		s.applyScan(d, run, nil, 0)
 		if rng.Intn(4) == 0 {
 			f := int64(rng.Intn(14))
 			d.Freezes = append(d.Freezes, Freeze{From: f, Until: f + int64(rng.Intn(4))})
@@ -96,7 +96,7 @@ func closesFor(s *State, d *Deployment, p Pkg, u Release) bool {
 		return false
 	}
 	for _, a := range s.advsByPkg[p] {
-		if _, open := s.exposures[d.ID][a.ID]; open && !rangesContain(a.Ranges, u.V) {
+		if _, open := s.exposures[d.ID][a.Index]; open && !rangesContain(a.Ranges, u.V) {
 			return true
 		}
 	}
@@ -168,7 +168,7 @@ func TestPlanSharesASlot(t *testing.T) {
 		s.addRelease(p, Release{V: mustVersion(t, ecoHeron, r)})
 	}
 	for _, d := range s.deps {
-		s.applyScan(d, map[Pkg]Version{p: mustVersion(t, ecoHeron, "1.0")}, 0)
+		s.applyScan(d, map[Pkg]Version{p: mustVersion(t, ecoHeron, "1.0")}, nil, 0)
 	}
 	fixed := mustVersion(t, ecoHeron, "2.0")
 	s.addAdvisory(&Advisory{ID: "A1", Pkg: p, Sev: 50, Ranges: []Range{{Fixed: &fixed}}})
@@ -215,7 +215,7 @@ func TestSlotPlanWorstCaseFitsTimeout(t *testing.T) {
 		for _, p := range pkgs {
 			run[p] = s.releases[p][rng.Intn(50)].V
 		}
-		s.applyScan(d, run, 0)
+		s.applyScan(d, run, nil, 0)
 	}
 	for i := 0; i < 600; i++ {
 		p := pkgs[i%30]

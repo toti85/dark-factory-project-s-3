@@ -39,7 +39,7 @@ func specExample(t *testing.T) *State {
 	s.addRelease(worker, Release{V: mustVersion(t, ecoPlain, "2.0.0"),
 		Requires: []Requirement{{libz, rangeOf(t, ecoPlain, "1.1.0", "2.0.0")}}})
 	one := mustVersion(t, ecoPlain, "1.0.0")
-	s.applyScan(s.deps["d1"], map[Pkg]Version{libz: one, api: one, worker: one}, 0)
+	s.applyScan(s.deps["d1"], map[Pkg]Version{libz: one, api: one, worker: one}, nil, 0)
 	s.addAdvisory(&Advisory{ID: "A1", Pkg: libz, Sev: 50, Ranges: []Range{rangeOf(t, ecoPlain, "", "1.1.0")}})
 	return s
 }
@@ -109,7 +109,7 @@ func randomDepFleet(rng *rand.Rand) *State {
 				run[p] = ver(1)
 			}
 		}
-		s.applyScan(d, run, 0)
+		s.applyScan(d, run, nil, 0)
 	}
 	for i := 0; i < 1+rng.Intn(3); i++ {
 		p := pkgs[rng.Intn(len(pkgs))]
@@ -233,7 +233,7 @@ func bruteSet(s *State, d *Deployment, planned map[Pkg]Version, groups map[strin
 					cost++
 				}
 				for _, a := range s.advsByPkg[p] {
-					if _, open := s.exposures[d.ID][a.ID]; open && !rangesContain(a.Ranges, v) {
+					if _, open := s.exposures[d.ID][a.Index]; open && !rangesContain(a.Ranges, v) {
 						closes = true
 					}
 				}
@@ -299,7 +299,7 @@ func TestDenseRequirementsStayWithinTheLimit(t *testing.T) {
 		for _, p := range pkgs {
 			run[p] = s.releases[p][40+rng.Intn(20)].V
 		}
-		s.applyScan(d, run, 0)
+		s.applyScan(d, run, nil, 0)
 	}
 	for i := 0; i < 600; i++ {
 		p := pkgs[i%30]
@@ -395,7 +395,7 @@ func TestRealisticFleetPlansCompletely(t *testing.T) {
 				break
 			}
 		}
-		s.applyScan(d, run, 0)
+		s.applyScan(d, run, nil, 0)
 	}
 	for i := 0; i < 600; i++ {
 		p := pkgs[rng.Intn(100)]
