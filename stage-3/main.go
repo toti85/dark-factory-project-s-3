@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"time"
 )
 
@@ -17,6 +18,9 @@ func main() {
 	if dir == "" {
 		dir = "/data"
 	}
+	// The container has 3 GiB: let the collector work harder well before that, rather than
+	// let garbage grow the heap toward it.
+	debug.SetMemoryLimit(2 << 30)
 	store, doc, journal, err := openStore(dir)
 	if err != nil {
 		log.Fatalf("open data directory: %v", err)

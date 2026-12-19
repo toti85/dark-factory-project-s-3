@@ -32,25 +32,107 @@ type Deployment struct {
 	Crit     int64
 	Windows  []int64
 	Run      map[Pkg]Version // what the latest scan reported, as it wrote it
+	RunList  runList         // the same, as a list in package order
 	LastScan *int64
 	Freezes  []Freeze
-	History  []DeploymentAt // one entry per scan or change, in day order
+	History  []DeploymentAt // at most one entry per day, in day order
+	// unsettled: exposures changed on the latest entry's day and its open list is not
+	// yet built (see settle)
+	unsettled bool
 }
 
-// DeploymentAt is a deployment as it stood after a scan or change on Day. Run maps are
-// never modified after a scan installs them, so entries share them safely.
+// DeploymentAt is a deployment as it stood after a scan, a change or an advisory's
+// publication on Day, with the exposures it then had open. Run maps and Open lists are
+// never modified once recorded, so entries share them safely.
 type DeploymentAt struct {
 	Day      int64
 	Crit     int64
 	Windows  []int64
-	Run      map[Pkg]Version
+	Run      runList
 	LastScan *int64
+	Open     []openRef // sorted by advisory id
 }
 
-// record appends the deployment's current values to its history.
-func (d *Deployment) record(day int64) {
-	d.History = append(d.History, DeploymentAt{Day: day, Crit: d.Crit, Windows: d.Windows,
-		Run: d.Run, LastScan: d.LastScan})
+// runList is what a deployment runs, in package order: a compact form for history.
+type runList []runned
+
+type runned struct {
+	Pkg Pkg
+	V   Version
+}
+
+func newRunList(run map[Pkg]Version) runList {
+	out := make(runList, 0, len(run))
+	for _, p := range sortedPkgs(run) {
+		out = append(out, runned{p, run[p]})
+	}
+	return out
+}
+
+// get returns the version of p in the list.
+func (l runList) get(p Pkg) (Version, bool) {
+	i := sort.Search(len(l), func(i int) bool { return !pkgLess(l[i].Pkg, p) })
+	if i < len(l) && l[i].Pkg == p {
+		return l[i].V, true
+	}
+	return Version{}, false
+}
+
+// openRef is an open exposure in a history entry: the advisory's index and the opening day.
+type openRef struct {
+	adv    int32
+	opened int64
+}
+
+// record notes the deployment's current values in its history. Only the end of a day
+// can be read back, so a deployment has one entry per day: a later event the same day
+// overwrites it. When exposures changed, the entry's open list is built once the day is
+// over (settle), from the exposures as they then stand.
+func (s *State) record(d *Deployment, day int64, exposuresChanged bool) {
+	at := DeploymentAt{Day: day, Crit: d.Crit, Windows: d.Windows, Run: d.RunList, LastScan: d.LastScan}
+	if n := len(d.History); n > 0 && d.History[n-1].Day == day {
+		at.Open = d.History[n-1].Open
+		d.History[n-1] = at
+	} else {
+		if n > 0 {
+			at.Open = d.History[n-1].Open
+		}
+		d.History = append(d.History, at)
+	}
+	if exposuresChanged && !d.unsettled {
+		d.unsettled = true
+		s.unsettled = append(s.unsettled, d)
+	}
+}
+
+// settle builds the open lists of the entries recorded on the highest accepted day; it
+// runs before a request moves past that day, when those entries become final.
+func (s *State) settle() {
+	if len(s.unsettled) == 0 {
+		return
+	}
+	if len(s.advRank) != len(s.advList) { // rank advisories by id, to sort by number
+		order := make([]int32, len(s.advList))
+		for i := range order {
+			order[i] = int32(i)
+		}
+		sort.Slice(order, func(i, j int) bool { return s.advList[order[i]].ID < s.advList[order[j]].ID })
+		s.advRank = make([]int32, len(order))
+		for r, i := range order {
+			s.advRank[i] = int32(r)
+		}
+	}
+	for _, d := range s.unsettled {
+		m := s.exposures[d.ID]
+		open := make([]openRef, 0, len(m))
+		for _, e := range m {
+			open = append(open, openRef{adv: s.advs[e.Adv].Index, opened: e.Opened})
+		}
+		sort.Slice(open, func(i, j int) bool { return s.advRank[open[i].adv] < s.advRank[open[j].adv] })
+		d.History[len(d.History)-1].Open = open
+		d.unsettled = false
+	}
+	s.unsettled = s.unsettled[:0]
 }
 
 // at returns the deployment as it stood at the end of day. The first entry is the reset.
@@ -88,6 +170,7 @@ type Advisory struct {
 	Lik       int64
 	Published int64
 	Exploited *int64
+	Index     int32 // position in State.advList
 }
 
 func (a *Advisory) exploitedBy(day int64) bool { return a.Exploited != nil && *a.Exploited <= day }
@@ -111,12 +194,6 @@ type Exposure struct {
 	Adv    string
 	Opened int64
 	FixBy  int64
-	Closed *int64 // the day it stopped holding; nil while open
-}
-
-// openAt reports whether the exposure was open at the end of day.
-func (e *Exposure) openAt(day int64) bool {
-	return e.Opened <= day && (e.Closed == nil || *e.Closed > day)
 }
 
 // Requirement is a release's requirement on another package of its ecosystem (stage 3).
@@ -141,9 +218,14 @@ type Upgrade struct {
 // Stored is a completed response kept for an idempotency key (§12).
 type Stored struct {
 	Path   string
-	Body   string // canonical request body
+	Body   [32]byte // sha256 of the canonical request body
 	Status int
 	Resp   []byte
+	// A scan or change keeps, instead of Resp, the deployment it answered with as it then
+	// stood and the mode of the service that answered (see storedResponse).
+	dep  *Deployment
+	at   *DeploymentAt
+	mode int
 }
 
 // State is the whole service state, derived from a reset base and a log of commands.
@@ -157,7 +239,11 @@ type State struct {
 	advs       map[string]*Advisory
 	advsByPkg  map[Pkg][]*Advisory
 	exposures  map[string]map[string]*Exposure // deployment -> advisory -> open exposure
-	history    map[string][]*Exposure          // deployment -> every exposure, in opening order
+	advList    []*Advisory                     // advisories in publication order
+	unsettled  []*Deployment                   // deployments whose latest entry awaits settle
+	contains   map[*versionKey]containsMemo    // see containing
+	byText     map[Pkg]map[string]int          // package -> release text -> position
+	advRank    []int32                         // advisory index -> rank by id (see settle)
 	plans      map[int64][]Upgrade
 	highestDay int64
 	idem       map[string]map[string]*Stored // caller -> key -> response
@@ -165,6 +251,8 @@ type State struct {
 	// an imported export of that service replays, so its responses take that service's
 	// shape and its plans that service's policy and repeat exactly as first sent.
 	mode int
+	// replaying is set while journaled commands are run again (restart or import)
+	replaying bool
 	// asOfFloor is the earliest day as_of may name: the past before an import of an
 	// earlier service's export is not recorded.
 	asOfFloor int64
@@ -186,7 +274,8 @@ func newState(base *ResetBody) *State {
 		advs:      map[string]*Advisory{},
 		advsByPkg: map[Pkg][]*Advisory{},
 		exposures: map[string]map[string]*Exposure{},
-		history:   map[string][]*Exposure{},
+		contains:  map[*versionKey]containsMemo{},
+		byText:    map[Pkg]map[string]int{},
 		mode:      modeStage3,
 		plans:     map[int64][]Upgrade{},
 		idem:      map[string]map[string]*Stored{},
@@ -198,8 +287,8 @@ func newState(base *ResetBody) *State {
 	for _, d := range base.Deployments {
 		dep := &Deployment{ID: d.ID, Team: d.Team, Crit: d.Crit,
 			Windows: append([]int64(nil), d.Windows...), Run: map[Pkg]Version{}}
-		dep.record(0)
 		s.deps[d.ID] = dep
+		s.record(dep, 0, true)
 		s.depOrder = append(s.depOrder, d.ID)
 	}
 	sort.Strings(s.depOrder)
@@ -223,6 +312,14 @@ func (s *State) setToken(caller, token string) {
 	s.everHeld[token] = true
 }
 
+// releaseNamed returns the release of p written exactly as text, if any.
+func (s *State) releaseNamed(p Pkg, text string) *Release {
+	if i, ok := s.byText[p][text]; ok {
+		return &s.releases[p][i]
+	}
+	return nil
+}
+
 // findRelease returns the index of the release that is the same version as v, or -1.
 func (s *State) findRelease(p Pkg, v Version) int {
 	rs := s.releases[p]
@@ -240,6 +337,11 @@ func (s *State) addRelease(p Pkg, r Release) {
 	copy(rs[i+1:], rs[i:])
 	rs[i] = r
 	s.releases[p] = rs
+	idx := make(map[string]int, len(rs))
+	for j := range rs {
+		idx[rs[j].V.Text] = j
+	}
+	s.byText[p] = idx
 }
 
 // release returns the release of the version v of p, or nil.
@@ -258,15 +360,18 @@ func (s *State) openExposure(dep string, a *Advisory, day int64) {
 	}
 	e := &Exposure{Dep: dep, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
 	m[a.ID] = e
-	s.history[dep] = append(s.history[dep], e)
 }
 
 func (s *State) addAdvisory(a *Advisory) {
+	a.Index = int32(len(s.advList))
+	s.advList = append(s.advList, a)
 	s.advs[a.ID] = a
 	s.advsByPkg[a.Pkg] = append(s.advsByPkg[a.Pkg], a)
-	for _, d := range s.deps {
+	for _, id := range s.depOrder {
+		d := s.deps[id]
 		if v, ok := d.Run[a.Pkg]; ok && rangesContain(a.Ranges, v) {
 			s.openExposure(d.ID, a, a.Published)
+			s.record(d, a.Published, true)
 		}
 	}
 }
@@ -274,28 +379,47 @@ func (s *State) addAdvisory(a *Advisory) {
 // applyScan replaces what d runs and opens or closes its exposures (§1 rules 1 and 2).
 func (s *State) applyScan(d *Deployment, run map[Pkg]Version, day int64) {
 	d.Run = run
+	d.RunList = newRunList(run)
 	d.LastScan = &day
-	d.record(day)
-	holds := map[string]*Advisory{}
+	defer s.record(d, day, true)
+	// Packages are distinct and an advisory names one package, so no advisory repeats.
+	var holds []*Advisory
 	for p, v := range run {
-		for _, a := range s.advsByPkg[p] {
-			if rangesContain(a.Ranges, v) {
-				holds[a.ID] = a
-			}
+		holds = append(holds, s.containing(p, v)...)
+	}
+	old := s.exposures[d.ID]
+	now := make(map[string]*Exposure, len(holds))
+	for _, a := range holds {
+		if e := old[a.ID]; e != nil {
+			now[a.ID] = e // still holds: the same exposure
+		} else {
+			now[a.ID] = &Exposure{Dep: d.ID, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
 		}
 	}
-	for id, e := range s.exposures[d.ID] {
-		if holds[id] == nil {
-			closed := day
-			e.Closed = &closed
-			delete(s.exposures[d.ID], id)
+	s.exposures[d.ID] = now
+}
+
+// containing lists the advisories of p whose ranges contain v. Versions a scan reports
+// share their release's parsed key, so the answer is kept per key until p gains an
+// advisory.
+func (s *State) containing(p Pkg, v Version) []*Advisory {
+	advs := s.advsByPkg[p]
+	if c, ok := s.contains[v.versionKey]; ok && c.known == len(advs) {
+		return c.advs
+	}
+	var out []*Advisory
+	for _, a := range advs {
+		if rangesContain(a.Ranges, v) {
+			out = append(out, a)
 		}
 	}
-	for id, a := range holds {
-		if s.exposures[d.ID][id] == nil {
-			s.openExposure(d.ID, a, day)
-		}
-	}
+	s.contains[v.versionKey] = containsMemo{known: len(advs), advs: out}
+	return out
+}
+
+type containsMemo struct {
+	known int // how many advisories p had when the answer was worked out
+	advs  []*Advisory
 }
 
 // weight is an open exposure's weight on day (§11).

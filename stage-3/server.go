@@ -1,27 +1,35 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding"
+	"encoding/hex"
 	"encoding/json"
+	"hash"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
 )
 
-// Server serialises state changes behind one lock; a change is journaled durably before
-// the lock is released, so no reader sees, and no response reports, an unsaved change.
+// Server serialises state changes behind one lock and writes each to the journal before
+// releasing it. A response is sent only once every journal entry written when it was made
+// is on disk, so no response reports an unsaved change.
 type Server struct {
 	mu     sync.RWMutex
 	store  *Store
 	state  *State
 	base   json.RawMessage
-	stage1 []Entry // commands run by an imported stage-1 service
-	stage2 []Entry // commands run by an imported stage-2 service
-	log    []Entry
+	stage1 []byte // JSON list of the commands run by an imported stage-1 service
+	stage2 []byte // JSON list of the commands run by an imported stage-2 service
+	log    []byte // this service's journal entries, as JSON lines joined by commas
+	sum    hash.Hash
 
 	memoMu    sync.Mutex                       // guards summaries; readers share the state lock
 	summaries map[int64]map[string]interface{} // past days' summaries of the current state
@@ -40,8 +48,33 @@ func newServer(store *Store, doc *Doc, journal []Entry) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	srv.state, srv.base, srv.stage1, srv.stage2, srv.log = st, doc.Base, doc.Stage1, doc.Stage2, log
+	srv.install(doc, log, st)
 	return srv, nil
+}
+
+// install makes st the state, with the export document's parts it was rebuilt from.
+func (srv *Server) install(doc *Doc, log []Entry, st *State) {
+	srv.state = st
+	srv.base, _ = json.Marshal(doc.Base)
+	srv.stage1, _ = json.Marshal(nonNil(doc.Stage1))
+	srv.stage2, _ = json.Marshal(nonNil(doc.Stage2))
+	srv.sum = docHash(doc.Base, doc.Stage1, doc.Stage2)
+	srv.log = nil
+	for i, e := range log {
+		if i < len(doc.lines) {
+			srv.appendLog(doc.lines[i]) // worked out when the document was read
+		} else {
+			srv.appendLog(entryLine(e))
+		}
+	}
+}
+
+func (srv *Server) appendLog(line []byte) {
+	if len(srv.log) > 0 {
+		srv.log = append(srv.log, ',')
+	}
+	srv.log = append(srv.log, line...)
+	addLine(srv.sum, line)
 }
 
 // rebuild replays the commands of a stage-1 service, of a stage-2 service, then this
@@ -56,6 +89,9 @@ func rebuild(base json.RawMessage, stage1, stage2, entries []Entry) (*State, err
 		}
 	}
 	st := newState(b)
+	// A rebuild allocates much that soon is garbage: collect less often meanwhile (the
+	// memory limit set at start still bounds the heap).
+	defer debug.SetGCPercent(debug.SetGCPercent(800))
 	for _, part := range []struct {
 		mode    int
 		entries []Entry
@@ -74,11 +110,20 @@ func rebuild(base json.RawMessage, stage1, stage2, entries []Entry) (*State, err
 }
 
 func replay(st *State, entries []Entry) error {
-	for _, e := range entries {
+	st.replaying = true
+	defer func() { st.replaying = false }()
+	scans := decodeScans(entries)
+	for i, e := range entries {
 		if !postAllowed(e.Path, e.Caller) {
 			return &invalid{"log entry by a caller that may not make it"}
 		}
-		cmd, status, msg := parseCommand(st, e.Caller, e.Path, e.Body)
+		cmd, status, msg := scans[i], 0, ""
+		if e.Scan != "" && (cmd == nil || st.deps[cmd.(*scanCmd).dep] == nil) {
+			return &invalid{"log entry has an unreadable scan"}
+		}
+		if cmd == nil {
+			cmd, status, msg = parseCommand(st, e.Caller, e.Path, e.Body)
+		}
 		if cmd == nil {
 			return &invalid{"log entry refused: " + strconv.Itoa(status) + " " + msg}
 		}
@@ -89,7 +134,11 @@ func replay(st *State, entries []Entry) error {
 			}
 			pc.recorded = ups
 		}
-		if _, _, logged := st.execute(e.Caller, e.Path, e.Key, e.Body, cmd); !logged {
+		digest, ok := entryDigest(e)
+		if !ok {
+			return &invalid{"log entry has an unreadable digest"}
+		}
+		if _, _, logged := st.execute(e.Caller, e.Path, e.Key, digest, cmd); !logged {
 			return &invalid{"log entry is a repeat"}
 		}
 	}
@@ -123,7 +172,9 @@ func parseCommand(st *State, caller, path string, raw []byte) (cmd Command, stat
 		if st.deps[segs[1]] == nil {
 			return nil, 404, "unknown deployment"
 		}
-		if segs[2] == "scans" {
+		if segs[2] == "scans" && st.replaying {
+			cmd, err = parseJournaledScan(segs[1], raw)
+		} else if segs[2] == "scans" {
 			cmd, err = parseScan(segs[1], raw)
 		} else {
 			cmd, err = parseChange(segs[1], raw)
@@ -202,18 +253,45 @@ func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		serveDashboard(w)
 		return
 	}
+	p := &pending{header: http.Header{}, status: 200}
 	switch r.Method {
 	case http.MethodPost:
 		if postRole(path) == "" {
 			writeError(w, 404, "not_found", "no such endpoint")
 			return
 		}
-		srv.handlePost(w, r)
+		srv.handlePost(p, r)
 	case http.MethodGet:
-		srv.handleGet(w, r)
+		srv.handleGet(p, r)
 	default:
 		writeError(w, 404, "not_found", "no such endpoint")
+		return
 	}
+	if err := srv.store.waitDurable(p.seq); err != nil {
+		log.Fatalf("journal sync failed: %v", err)
+	}
+	p.send(w)
+}
+
+// pending holds a response until the journal entries written when it was made are on
+// disk: seq is the latest of them.
+type pending struct {
+	header http.Header
+	status int
+	body   []byte
+	seq    uint64
+}
+
+func (p *pending) Header() http.Header         { return p.header }
+func (p *pending) WriteHeader(status int)      { p.status = status }
+func (p *pending) Write(b []byte) (int, error) { p.body = append(p.body, b...); return len(b), nil }
+
+func (p *pending) send(w http.ResponseWriter) {
+	for k, v := range p.header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(p.status)
+	w.Write(p.body)
 }
 
 // caller authenticates the request; ok is false when a 401 was written.
@@ -233,10 +311,11 @@ func validKey(k string) bool {
 	return n >= 1 && n <= 200
 }
 
-func (srv *Server) handlePost(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) handlePost(w *pending, r *http.Request) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
+	defer func() { w.seq = srv.store.seq() }() // runs before the unlock
 	caller, ok := srv.caller(w, r)
 	if !ok {
 		return
@@ -264,16 +343,23 @@ func (srv *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 422, "validation_failed", "Idempotency-Key must be 1 to 200 characters")
 		return
 	}
-	status, resp, logged := srv.state.execute(caller, path, key, raw, cmd)
+	digest := bodyDigest(raw)
+	status, resp, logged := srv.state.execute(caller, path, key, digest, cmd)
 	if logged {
-		e := Entry{Caller: caller, Path: path, Key: key, Body: compact(raw)}
+		e := Entry{Caller: caller, Path: path, Key: key, Digest: hex.EncodeToString(digest[:])}
+		if sc, isScan := cmd.(*scanCmd); isScan {
+			e.Scan = encodeScan(sc)
+		} else {
+			e.Body = compact(raw)
+		}
 		if pc, isPlan := cmd.(*planCmd); isPlan && pc.made != nil {
 			e.Plan = encodePlan(pc.made)
 		}
-		if err := srv.store.append(e); err != nil {
+		line := entryLine(e)
+		if _, err := srv.store.write(line); err != nil {
 			log.Fatalf("journal write failed: %v", err)
 		}
-		srv.log = append(srv.log, e)
+		srv.appendLog(line)
 	}
 	writeJSON(w, status, resp)
 }
@@ -283,7 +369,7 @@ func compact(raw []byte) json.RawMessage {
 	return out
 }
 
-func (srv *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+func (srv *Server) handleGet(w *pending, r *http.Request) {
 	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	var allowTeam bool
 	switch {
@@ -296,6 +382,7 @@ func (srv *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 	}
 	srv.mu.RLock()
 	defer srv.mu.RUnlock()
+	defer func() { w.seq = srv.store.seq() }() // runs before the unlock
 	caller, ok := srv.caller(w, r)
 	if !ok {
 		return
@@ -436,7 +523,9 @@ func (srv *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 422, "validation_failed", err.Error())
 		return
 	}
-	srv.replace(w, newDoc(b.encode(), nil, nil, nil), newState(b))
+	doc := newDoc(b.encode(), nil, nil, nil)
+	raw, _ = json.Marshal(doc)
+	srv.replace(w, raw, doc, newState(b))
 }
 
 func (srv *Server) handleImport(w http.ResponseWriter, r *http.Request) {
@@ -455,27 +544,109 @@ func (srv *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 422, "validation_failed", "export does not replay: "+err.Error())
 		return
 	}
-	srv.replace(w, doc, st)
+	if isEarlierFormat(raw) {
+		raw, _ = json.Marshal(doc) // an earlier service's export, kept in this format
+	}
+	srv.replace(w, raw, doc, st)
 }
 
-// replace durably installs a new snapshot and its state, then answers 204.
-func (srv *Server) replace(w http.ResponseWriter, doc *Doc, st *State) {
+// isEarlierFormat reports whether raw is an earlier service's export (converted by parseDoc).
+func isEarlierFormat(raw []byte) bool {
+	var probe struct {
+		Format string `json:"format"`
+	}
+	return json.Unmarshal(raw, &probe) != nil || probe.Format != exportFormat
+}
+
+// replace durably installs a new snapshot (raw, the export document doc) and its state,
+// then answers 204.
+func (srv *Server) replace(w http.ResponseWriter, raw []byte, doc *Doc, st *State) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
-	if err := srv.store.rebase(doc); err != nil {
+	if err := srv.store.rebase(raw); err != nil {
 		log.Fatalf("snapshot write failed: %v", err)
 	}
-	srv.state, srv.base, srv.stage1, srv.stage2 = st, doc.Base, doc.Stage1, doc.Stage2
+	srv.install(doc, doc.Log, st)
 	srv.memoMu.Lock()
 	srv.summaries = map[int64]map[string]interface{}{}
 	srv.memoMu.Unlock()
-	srv.log = append([]Entry(nil), doc.Log...)
 	w.WriteHeader(204)
 }
 
+// handleExport writes the export document from the parts kept for it, so its cost is
+// the copy of the journal lines, not a pass over the state.
 func (srv *Server) handleExport(w http.ResponseWriter) {
 	srv.mu.RLock()
-	doc := newDoc(srv.base, srv.stage1, srv.stage2, srv.log)
+	base, s1, s2, lines := srv.base, srv.stage1, srv.stage2, srv.log
+	state, _ := srv.sum.(encoding.BinaryMarshaler).MarshalBinary()
+	seq := srv.store.seq()
 	srv.mu.RUnlock()
-	writeValue(w, 200, doc)
+	sum := sha256.New()
+	sum.(encoding.BinaryUnmarshaler).UnmarshalBinary(state)
+	if err := srv.store.waitDurable(seq); err != nil {
+		log.Fatalf("journal sync failed: %v", err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	for _, part := range [][]byte{
+		[]byte(`{"format":"` + exportFormat + `","base":`), base,
+		[]byte(`,"stage1":`), s1, []byte(`,"stage2":`), s2, []byte(`,"log":[`), lines,
+		[]byte(`],"checksum":"` + hex.EncodeToString(sum.Sum(nil)) + `"}`),
+	} {
+		w.Write(part)
+	}
+}
+
+// bodyDigest identifies a request body by its canonical form, so equal bodies written
+// differently are the same request (§12).
+func bodyDigest(raw []byte) [32]byte {
+	canon, _ := canonical(raw)
+	return sha256.Sum256([]byte(canon))
+}
+
+// entryDigest is a journal entry's body digest: recorded with the entry, or computed for
+// entries of earlier services' exports, which do not carry it.
+func entryDigest(e Entry) ([32]byte, bool) {
+	var d [32]byte
+	if e.Digest == "" {
+		return bodyDigest(e.Body), true
+	}
+	b, err := hex.DecodeString(e.Digest)
+	if err != nil || len(b) != len(d) {
+		return d, false
+	}
+	copy(d[:], b)
+	return d, true
+}
+
+// decodeScans decodes the journaled scans among entries in parallel: they are most of a
+// long journal, and decoding needs no state. Other entries are left nil.
+func decodeScans(entries []Entry) []Command {
+	out := make([]Command, len(entries))
+	workers := runtime.NumCPU()
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(entries); i += workers {
+				segs := strings.Split(strings.Trim(entries[i].Path, "/"), "/")
+				if len(segs) != 3 || segs[0] != "deployments" || segs[2] != "scans" {
+					continue
+				}
+				var cmd Command
+				var err error
+				if entries[i].Scan != "" {
+					cmd, err = decodeScan(segs[1], entries[i].Scan)
+				} else {
+					cmd, err = parseJournaledScan(segs[1], entries[i].Body)
+				}
+				if err == nil {
+					out[i] = cmd
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	return out
 }

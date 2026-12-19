@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // Durability (§2): the state is a reset base plus a log of journaled commands. The base and
@@ -33,8 +35,10 @@ type Entry struct {
 	Caller string          `json:"c"`
 	Path   string          `json:"p"`
 	Key    string          `json:"k"`
-	Body   json.RawMessage `json:"b"`
+	Body   json.RawMessage `json:"b,omitempty"`
+	Scan   string          `json:"s,omitempty"` // a scan, compactly (see encodeScan), in place of Body
 	Plan   json.RawMessage `json:"r,omitempty"` // the upgrades a stage-3 plan made
+	Digest string          `json:"h,omitempty"` // hex sha256 of the canonical body
 }
 
 // Doc is the export document (§13) and the snapshot content: a reset base, then the
@@ -46,6 +50,7 @@ type Doc struct {
 	Stage2   []Entry         `json:"stage2"`
 	Log      []Entry         `json:"log"`
 	Checksum string          `json:"checksum"`
+	lines    [][]byte        // each Log entry's line, when parsed
 }
 
 // stage2Doc and stage1Doc are the export documents of the earlier services.
@@ -77,14 +82,46 @@ func sha(v interface{}) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// docHash starts the checksum of an export document: the format, the base and the
+// imported earlier logs, each on its own line; every log entry's line then follows
+// (addLine). The service keeps the hash running as entries are journaled, so an export
+// needs no pass over the log.
+func docHash(base json.RawMessage, s1, s2 []Entry) hash.Hash {
+	h := sha256.New()
+	base, _ = json.Marshal(base) // compact: the checksum does not depend on whitespace
+	j1, _ := json.Marshal(nonNil(s1))
+	j2, _ := json.Marshal(nonNil(s2))
+	for _, part := range [][]byte{[]byte(exportFormat), base, j1, j2} {
+		h.Write(part)
+		h.Write([]byte{'\n'})
+	}
+	return h
+}
+
+func addLine(h hash.Hash, line []byte) {
+	h.Write(line)
+	h.Write([]byte{'\n'})
+}
+
+func entryLine(e Entry) []byte {
+	line, _ := json.Marshal(e)
+	return line
+}
+
 func docChecksum(base json.RawMessage, s1, s2, log []Entry) string {
-	return sha(struct {
-		F  string          `json:"f"`
-		B  json.RawMessage `json:"b"`
-		S1 []Entry         `json:"s1"`
-		S2 []Entry         `json:"s2"`
-		L  []Entry         `json:"l"`
-	}{exportFormat, base, nonNil(s1), nonNil(s2), nonNil(log)})
+	sum, _ := docChecksumLines(base, s1, s2, log)
+	return sum
+}
+
+// docChecksumLines is docChecksum, also returning each log entry's line.
+func docChecksumLines(base json.RawMessage, s1, s2, log []Entry) (string, [][]byte) {
+	h := docHash(base, s1, s2)
+	lines := make([][]byte, len(log))
+	for i, e := range log {
+		lines[i] = entryLine(e)
+		addLine(h, lines[i])
+	}
+	return hex.EncodeToString(h.Sum(nil)), lines
 }
 
 // stage2Checksum and stage1Checksum are the earlier services' document checksums.
@@ -136,10 +173,14 @@ func parseDoc(raw []byte) (*Doc, error) {
 	switch probe.Format {
 	case exportFormat:
 		var d Doc
-		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Stage1 == nil || d.Stage2 == nil || d.Log == nil ||
-			d.Checksum != docChecksum(d.Base, d.Stage1, d.Stage2, d.Log) {
+		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Stage1 == nil || d.Stage2 == nil || d.Log == nil {
 			return nil, errNotOurs
 		}
+		sum, lines := docChecksumLines(d.Base, d.Stage1, d.Stage2, d.Log)
+		if d.Checksum != sum {
+			return nil, errNotOurs
+		}
+		d.lines = lines
 		return &d, nil
 	case stage2Format:
 		var d stage2Doc
@@ -159,15 +200,23 @@ func parseDoc(raw []byte) (*Doc, error) {
 }
 
 type snapshotFile struct {
-	Gen int64 `json:"gen"`
-	Doc *Doc  `json:"doc"`
+	Gen int64           `json:"gen"`
+	Doc json.RawMessage `json:"doc"`
 }
 
-// Store owns the data directory.
+// Store owns the data directory. Journal writes happen under the server's write lock;
+// their fsyncs are shared: whoever waits for durability first syncs everything written so
+// far, and everyone whose write that covered goes on (group commit).
 type Store struct {
 	dir     string
 	gen     int64
 	journal *os.File
+
+	mu      sync.Mutex
+	synced  *sync.Cond
+	written uint64 // entries written to the journal file
+	durable uint64 // entries known to be on disk
+	syncing bool
 }
 
 // openStore loads the snapshot (nil when there is none) and the journal entries after it.
@@ -176,15 +225,19 @@ func openStore(dir string) (*Store, *Doc, []Entry, error) {
 		return nil, nil, nil, err
 	}
 	st := &Store{dir: dir}
+	st.synced = sync.NewCond(&st.mu)
 	var doc *Doc
 	raw, err := os.ReadFile(st.snapshotPath())
 	switch {
 	case err == nil:
 		var sf snapshotFile
-		if err := json.Unmarshal(raw, &sf); err != nil || sf.Doc == nil {
+		if err := json.Unmarshal(raw, &sf); err != nil {
 			return nil, nil, nil, fmt.Errorf("snapshot unreadable: %v", err)
 		}
-		st.gen, doc = sf.Gen, sf.Doc
+		if doc, err = parseDoc(sf.Doc); err != nil {
+			return nil, nil, nil, fmt.Errorf("snapshot unreadable: %v", err)
+		}
+		st.gen = sf.Gen
 	case !os.IsNotExist(err):
 		return nil, nil, nil, err
 	}
@@ -210,10 +263,10 @@ func (st *Store) openJournal() ([]Entry, error) {
 	}
 	var entries []Entry
 	var good int64
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, 1<<20)
 	for {
 		line, err := r.ReadBytes('\n')
-		if err == io.EOF || err != nil {
+		if err != nil {
 			break
 		}
 		var e Entry
@@ -239,27 +292,61 @@ func (st *Store) openJournal() ([]Entry, error) {
 	return entries, syncDir(st.dir)
 }
 
-// append journals one entry durably.
-func (st *Store) append(e Entry) error {
-	line, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
+// write appends one entry's line to the journal and returns its sequence number. It is
+// on disk once waitDurable(seq) returns.
+func (st *Store) write(line []byte) (uint64, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if _, err := st.journal.Write(append(line, '\n')); err != nil {
-		return err
+		return 0, err
 	}
-	return st.journal.Sync()
+	st.written++
+	return st.written, nil
 }
 
-// rebase makes doc the new snapshot with an empty journal.
-func (st *Store) rebase(doc *Doc) error {
-	next := st.gen + 1
-	raw, err := json.Marshal(snapshotFile{Gen: next, Doc: doc})
-	if err != nil {
-		return err
+// seq is the sequence number of the latest entry written.
+func (st *Store) seq() uint64 {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.written
+}
+
+// waitDurable returns once every entry up to seq is on disk.
+func (st *Store) waitDurable(seq uint64) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for st.durable < seq {
+		if st.syncing {
+			st.synced.Wait()
+			continue
+		}
+		st.syncing = true
+		target, f := st.written, st.journal
+		st.mu.Unlock()
+		err := f.Sync()
+		st.mu.Lock()
+		st.syncing = false
+		st.synced.Broadcast()
+		if err != nil {
+			return err
+		}
+		if target > st.durable {
+			st.durable = target
+		}
 	}
+	return nil
+}
+
+// rebase makes doc (an export document) the new snapshot with an empty journal.
+func (st *Store) rebase(doc []byte) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for st.syncing {
+		st.synced.Wait()
+	}
+	next := st.gen + 1
 	tmp := st.snapshotPath() + ".tmp"
-	if err := writeSynced(tmp, raw); err != nil {
+	if err := writeSynced(tmp, snapshotBytes(next, doc)); err != nil {
 		return err
 	}
 	if err := writeSynced(st.journalPath(next), nil); err != nil {
@@ -278,7 +365,16 @@ func (st *Store) rebase(doc *Doc) error {
 		return err
 	}
 	os.Remove(st.journalPath(old))
+	st.durable = st.written // everything before is in the snapshot
+	st.synced.Broadcast()
 	return nil
+}
+
+func snapshotBytes(gen int64, doc []byte) []byte {
+	out := make([]byte, 0, len(doc)+40)
+	out = append(out, fmt.Sprintf(`{"gen":%d,"doc":`, gen)...)
+	out = append(out, doc...)
+	return append(out, '}')
 }
 
 func writeSynced(path string, data []byte) error {

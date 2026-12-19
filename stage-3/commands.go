@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"sort"
+	"strconv"
+	"strings"
 )
 
 // A Command is a validated state-changing request (§12 lists them). apply checks the state
@@ -280,18 +282,39 @@ func sortedPkgs(m map[Pkg]Version) []Pkg {
 }
 
 func (c *scanCmd) apply(s *State) (int, interface{}) {
-	for _, p := range sortedPkgs(c.run) {
-		if s.findRelease(p, c.run[p]) < 0 {
-			return 409, errBody("unknown_release", p.Name+" "+c.run[p].Text+" is not released")
-		}
-	}
-	d := s.deps[c.dep]
 	run := make(map[Pkg]Version, len(c.run))
 	for p, v := range c.run {
-		run[p] = v
+		rel := s.releaseNamed(p, v.Text)
+		if rel == nil {
+			if v.versionKey == nil { // a journaled scan, read without parsing (decodeScan)
+				v, _ = parseVersion(p.Eco, v.Text)
+				c.run[p] = v
+			}
+			rel = s.release(p, v)
+		}
+		if rel == nil {
+			return 409, s.unknownRelease(c.run)
+		}
+		// Keep the text the scan wrote but share the release's parsed key, so a quarter
+		// of rescans does not hold a parsed copy of every version it reported.
+		run[p] = Version{Eco: v.Eco, Text: v.Text, versionKey: rel.V.versionKey}
 	}
+	d := s.deps[c.dep]
 	s.applyScan(d, run, c.day)
+	if s.replaying {
+		return 200, nil // the answer is rendered again from the history when repeated
+	}
 	return 200, map[string]interface{}{"deployment": s.deploymentJSON(d)}
+}
+
+// unknownRelease names the first package, in package order, whose version is not released.
+func (s *State) unknownRelease(run map[Pkg]Version) interface{} {
+	for _, p := range sortedPkgs(run) {
+		if s.findRelease(p, run[p]) < 0 {
+			return errBody("unknown_release", p.Name+" "+run[p].Text+" is not released")
+		}
+	}
+	return nil
 }
 
 // ---- POST /deployments/{id}/changes
@@ -330,7 +353,7 @@ func (c *changeCmd) apply(s *State) (int, interface{}) {
 	if c.windows != nil {
 		d.Windows = append([]int64(nil), c.windows...)
 	}
-	d.record(c.day)
+	s.record(d, c.day, false)
 	return 200, map[string]interface{}{"deployment": s.deploymentJSON(d)}
 }
 
@@ -381,16 +404,18 @@ func (c *planCmd) apply(s *State) (int, interface{}) {
 // execute runs a validated command for caller under key (§12, §3): a repeat returns the
 // stored response, otherwise the stale check and the command run and the outcome is stored.
 // logged reports whether the state changed and the request must be journaled.
-func (s *State) execute(caller, path, key string, raw []byte, cmd Command) (status int, resp []byte, logged bool) {
-	canon, _ := canonical(raw)
+func (s *State) execute(caller, path, key string, digest [32]byte, cmd Command) (status int, resp []byte, logged bool) {
 	if st := s.idem[caller][key]; st != nil {
-		if st.Path == path && st.Body == canon {
-			return st.Status, st.Resp, false
+		if st.Path == path && st.Body == digest {
+			return st.Status, s.storedResponse(st), false
 		}
 		out, _ := json.Marshal(errBody("idempotency_key_reuse", "key used with another request"))
 		return 409, out, false
 	}
 	var body interface{}
+	if cmd.Day() > s.highestDay {
+		s.settle() // the highest day is about to be over
+	}
 	if cmd.Day() < s.highestDay {
 		status, body = 409, errBody("stale_time", "day is before the highest accepted day")
 	} else {
@@ -399,12 +424,48 @@ func (s *State) execute(caller, path, key string, raw []byte, cmd Command) (stat
 			s.highestDay = cmd.Day()
 		}
 	}
-	resp, _ = json.Marshal(body)
+	d := deploymentAnswered(s, cmd, status)
+	if d == nil || !s.replaying {
+		resp, _ = json.Marshal(body) // a replay needs no answer it can render again later
+	}
 	if s.idem[caller] == nil {
 		s.idem[caller] = map[string]*Stored{}
 	}
-	s.idem[caller][key] = &Stored{Path: path, Body: canon, Status: status, Resp: resp}
+	stored := &Stored{Path: path, Body: digest, Status: status, Resp: resp}
+	if d != nil {
+		// Scans and changes answer with the deployment, which the history already keeps:
+		// remember that instead of the bytes, and render it again for a repeat.
+		at := d.now()
+		stored.Resp, stored.dep, stored.at, stored.mode = nil, d, &at, s.mode
+	}
+	s.idem[caller][key] = stored
 	return status, resp, true
+}
+
+// deploymentAnswered is the deployment a successful scan or change answered with.
+func deploymentAnswered(s *State, cmd Command, status int) *Deployment {
+	if status != 200 {
+		return nil
+	}
+	switch c := cmd.(type) {
+	case *scanCmd:
+		return s.deps[c.dep]
+	case *changeCmd:
+		return s.deps[c.dep]
+	}
+	return nil
+}
+
+// storedResponse is the body first sent for a stored request.
+func (s *State) storedResponse(st *Stored) []byte {
+	if st.at == nil {
+		return st.Resp
+	}
+	mode := s.mode
+	s.mode = st.mode // the shape of the service that answered
+	out, _ := json.Marshal(map[string]interface{}{"deployment": s.deploymentAtJSON(st.dep, *st.at)})
+	s.mode = mode
+	return out
 }
 
 // ---- JSON views
@@ -464,4 +525,64 @@ func decodePlan(raw json.RawMessage) ([]Upgrade, bool) {
 		ups = append(ups, Upgrade{Dep: r.Dep, Pkg: Pkg{r.Eco, r.Package}, Version: v})
 	}
 	return ups, true
+}
+
+// parseJournaledScan reads a scan from the journal. It was validated when it was first
+// accepted, so a typed decoding is enough; it gives the same scan as parseScan.
+func parseJournaledScan(dep string, raw []byte) (Command, error) {
+	var body struct {
+		Day      int64 `json:"day"`
+		Packages []struct {
+			Ecosystem *string `json:"ecosystem"`
+			Package   string  `json:"package"`
+			Version   string  `json:"version"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, err
+	}
+	c := &scanCmd{dep: dep, run: make(map[Pkg]Version, len(body.Packages)), dayOf: dayOf{body.Day}}
+	for _, p := range body.Packages {
+		key := Pkg{Eco: ecoPlain, Name: p.Package}
+		if p.Ecosystem != nil {
+			key.Eco = *p.Ecosystem
+		}
+		v, ok := parseVersion(key.Eco, p.Version)
+		if !ok {
+			return nil, invalid{"journaled scan has an invalid version"}
+		}
+		c.run[key] = v
+	}
+	return c, nil
+}
+
+// encodeScan writes a validated scan compactly for the journal: its day, then one line per
+// package of ecosystem, name and version separated by tabs. Names and versions hold no
+// tabs or newlines.
+func encodeScan(c *scanCmd) string {
+	var b strings.Builder
+	b.WriteString(strconv.FormatInt(c.day, 10))
+	for _, p := range sortedPkgs(c.run) {
+		b.WriteString("\n" + p.Eco + "\t" + p.Name + "\t" + c.run[p].Text)
+	}
+	return b.String()
+}
+
+// decodeScan reads a scan written by encodeScan.
+func decodeScan(dep, text string) (Command, error) {
+	lines := strings.Split(text, "\n")
+	day, err := strconv.ParseInt(lines[0], 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	c := &scanCmd{dep: dep, run: make(map[Pkg]Version, len(lines)-1), dayOf: dayOf{day}}
+	for _, line := range lines[1:] {
+		f := strings.Split(line, "\t")
+		if len(f) != 3 || !validEcosystem(f[0]) {
+			return nil, invalid{"journaled scan is unreadable"}
+		}
+		// Parsed only if no release is written the same way (see scanCmd.apply).
+		c.run[Pkg{f[0], f[1]}] = Version{Eco: f[0], Text: f[2]}
+	}
+	return c, nil
 }

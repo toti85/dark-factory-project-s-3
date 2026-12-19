@@ -4,14 +4,14 @@ import "sort"
 
 // deploymentJSON shows a deployment as it stands now.
 func (s *State) deploymentJSON(d *Deployment) map[string]interface{} {
-	return s.deploymentAtJSON(d, DeploymentAt{Crit: d.Crit, Windows: d.Windows, Run: d.Run, LastScan: d.LastScan})
+	return s.deploymentAtJSON(d, d.now())
 }
 
 // deploymentAtJSON shows a deployment with the values it had at some point.
 func (s *State) deploymentAtJSON(d *Deployment, at DeploymentAt) map[string]interface{} {
 	pkgs := make([]interface{}, 0, len(at.Run))
-	for _, p := range sortedPkgs(at.Run) {
-		pkgs = append(pkgs, s.pkgFields(p, map[string]interface{}{"version": at.Run[p].Text}))
+	for _, r := range at.Run {
+		pkgs = append(pkgs, s.pkgFields(r.Pkg, map[string]interface{}{"version": r.V.Text}))
 	}
 	var last interface{}
 	if at.LastScan != nil {
@@ -52,7 +52,7 @@ func (s *State) viewAt(day int64) *fleetView {
 
 func (v *fleetView) deployment(d *Deployment) DeploymentAt {
 	if v.current {
-		return DeploymentAt{Crit: d.Crit, Windows: d.Windows, Run: d.Run, LastScan: d.LastScan}
+		return d.now()
 	}
 	return d.at(v.day)
 }
@@ -66,33 +66,37 @@ func (v *fleetView) open(depID string) []*Exposure {
 		}
 		return out
 	}
-	for _, e := range v.s.history[depID] {
-		if e.openAt(v.day) {
-			out = append(out, e)
-		}
+	for _, o := range v.s.deps[depID].at(v.day).Open {
+		a := v.s.advList[o.adv]
+		out = append(out, &Exposure{Dep: depID, Adv: a.ID, Opened: o.opened, FixBy: o.opened + fixByDelta(a.Sev)})
 	}
 	return out
 }
 
 // requiredBy maps each package the run requires, among packages it runs, to its requirers.
-func (s *State) requiredBy(run map[Pkg]Version) map[Pkg][]Pkg {
+func (s *State) requiredBy(run runList) map[Pkg][]Pkg {
 	g := map[Pkg][]Pkg{}
-	for p, ver := range run {
-		rel := s.release(p, ver)
+	for _, x := range run {
+		rel := s.release(x.Pkg, x.V)
 		if rel == nil {
 			continue
 		}
 		for _, r := range rel.Requires {
-			if _, runs := run[r.Pkg]; runs {
-				g[r.Pkg] = append(g[r.Pkg], p)
+			if _, runs := run.get(r.Pkg); runs {
+				g[r.Pkg] = append(g[r.Pkg], x.Pkg)
 			}
 		}
 	}
 	return g
 }
 
+// now is the deployment as it stands.
+func (d *Deployment) now() DeploymentAt {
+	return DeploymentAt{Crit: d.Crit, Windows: d.Windows, Run: d.RunList, LastScan: d.LastScan}
+}
+
 // via lists the top-level packages that reach x by requirements, by name, in order.
-func via(run map[Pkg]Version, requiredBy map[Pkg][]Pkg, x Pkg) []string {
+func via(run runList, requiredBy map[Pkg][]Pkg, x Pkg) []string {
 	seen := map[Pkg]bool{x: true}
 	queue := []Pkg{x}
 	names := map[string]bool{}
@@ -128,7 +132,7 @@ func (v *fleetView) exposureJSON(e *Exposure) exposureView {
 		v.graphs[d.ID] = g
 	}
 	return exposureView{Deployment: e.Dep, Advisory: e.Adv, Ecosystem: a.Pkg.Eco,
-		Package: a.Pkg.Name, Version: run[a.Pkg].Text, Via: via(run, g, a.Pkg), OpenedDay: e.Opened,
+		Package: a.Pkg.Name, Version: runVersion(run, a.Pkg).Text, Via: via(run, g, a.Pkg), OpenedDay: e.Opened,
 		FixBy: e.FixBy, Exploited: a.Exploited != nil && *a.Exploited <= v.day, Overdue: v.day > e.FixBy}
 }
 
@@ -189,4 +193,9 @@ func (v *fleetView) summary() map[string]interface{} {
 	}
 	return map[string]interface{}{"day": v.day, "open_exposures": open,
 		"overdue": overdue, "exploited_open": exploited, "risk": risk}
+}
+
+func runVersion(run runList, p Pkg) Version {
+	v, _ := run.get(p)
+	return v
 }
