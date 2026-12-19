@@ -82,6 +82,13 @@ func replay(st *State, entries []Entry) error {
 		if cmd == nil {
 			return &invalid{"log entry refused: " + strconv.Itoa(status) + " " + msg}
 		}
+		if pc, isPlan := cmd.(*planCmd); isPlan && e.Plan != nil {
+			ups, ok := decodePlan(e.Plan)
+			if !ok {
+				return &invalid{"log entry has an unreadable plan"}
+			}
+			pc.recorded = ups
+		}
 		if _, _, logged := st.execute(e.Caller, e.Path, e.Key, e.Body, cmd); !logged {
 			return &invalid{"log entry is a repeat"}
 		}
@@ -260,6 +267,9 @@ func (srv *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	status, resp, logged := srv.state.execute(caller, path, key, raw, cmd)
 	if logged {
 		e := Entry{Caller: caller, Path: path, Key: key, Body: compact(raw)}
+		if pc, isPlan := cmd.(*planCmd); isPlan && pc.made != nil {
+			e.Plan = encodePlan(pc.made)
+		}
 		if err := srv.store.append(e); err != nil {
 			log.Fatalf("journal write failed: %v", err)
 		}

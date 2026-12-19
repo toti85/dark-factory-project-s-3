@@ -14,7 +14,7 @@ import "container/heap"
 // while slots remain, takes its best closing release. So the plan ends either using every
 // slot or with every closable pair upgraded.
 func (s *State) buildPlanStage2(day int64, slots int) []Upgrade {
-	pl := s.newPlanner(day)
+	pl := s.newPlanner(day, nil)
 	pl.phase1(slots)
 	pl.phase2(slots)
 	return pl.upgrades
@@ -34,6 +34,15 @@ type planner struct {
 	used     int       // slots taken
 	upgrades []Upgrade
 	queue    actionHeap
+	rules    *depRules // stage 3: requirements an upgrade must keep (§1 rule 3); nil before
+	fitMemo  []fitMemo // per pair: its last rule-3 check
+}
+
+// fitMemo is a pair's last rule-3 check: the release, how many moves its deployment had
+// then, and the answer. The answer stands while the deployment gains no move.
+type fitMemo struct {
+	rel, moves int
+	ok         bool
 }
 
 // best returns the index of pair idx's allowed release with the highest score (oldest on a
@@ -65,8 +74,8 @@ func (pl *planner) bestChosen(idx int) int {
 	return best
 }
 
-func (s *State) newPlanner(day int64) *planner {
-	pl := &planner{s: s}
+func (s *State) newPlanner(day int64, rules *depRules) *planner {
+	pl := &planner{s: s, rules: rules}
 	pid := map[Pkg]int{}
 	intervals := map[Pkg][][][2]int{}
 	for _, depID := range s.depOrder {
@@ -145,6 +154,9 @@ func (pl *planner) assign(idx, rel int) {
 	p, id := pl.pairs[idx], pl.pkgOf[idx]
 	pl.assigned[idx] = true
 	pl.upgrades = append(pl.upgrades, Upgrade{Dep: p.dep.ID, Pkg: p.pkg, Version: pl.s.releases[p.pkg][rel].V})
+	if pl.rules != nil {
+		pl.rules.add(p.dep, p.pkg, &pl.s.releases[p.pkg][rel])
+	}
 	if p.pkg.Eco == ecoPlain {
 		return
 	}
@@ -167,8 +179,17 @@ func (pl *planner) phase1(slots int) {
 	for pl.used < slots && pl.queue.Len() > 0 {
 		a := heap.Pop(&pl.queue).(action)
 		if a.pair >= 0 { // a plain pair; only its own action assigns it
-			pl.used++
-			pl.assign(a.pair, a.rel)
+			if pl.fits(a.pair, a.rel) {
+				pl.used++
+				pl.assign(a.pair, a.rel)
+			} else if pl.rules != nil && !pl.rules.expired() {
+				// Rule 3 rules this release out; offer the pair's next best one.
+				p := pl.pairs[a.pair]
+				pl.allowed[a.pair][a.rel-p.first] = false
+				if i := pl.best(a.pair); i >= 0 && p.score[i] > 0 {
+					heap.Push(&pl.queue, action{gain: p.score[i], pkg: a.pkg, rel: p.first + i, pair: a.pair})
+				}
+			}
 			continue
 		}
 		if pl.chosen[a.pkg][a.rel] {
@@ -183,14 +204,60 @@ func (pl *planner) phase1(slots int) {
 			}
 			continue
 		}
-		pl.choose(a.pkg, a.rel)
+		// Members are pairs of different deployments, so each fits on its own. A member
+		// rule 3 rules out leaves the group, which then competes again with what is left.
+		var members []int
+		dropped := false
 		for _, idx := range pl.byPkg[a.pkg] {
 			p := pl.pairs[idx]
-			if i := a.rel - p.first; !pl.assigned[idx] && i >= 0 && pl.allowed[idx][i] && p.score[i] > 0 {
-				pl.assign(idx, a.rel)
+			i := a.rel - p.first
+			if pl.assigned[idx] || i < 0 || !pl.allowed[idx][i] || p.score[i] <= 0 {
+				continue
 			}
+			if pl.fits(idx, a.rel) {
+				members = append(members, idx)
+				continue
+			}
+			pl.allowed[idx][i] = false
+			pl.gain[a.pkg][a.rel] -= p.score[i]
+			dropped = true
+		}
+		if len(members) == 0 {
+			continue
+		}
+		// With members dropped the group is still the best when its remaining gain beats
+		// every other entry's bound; otherwise it competes again.
+		if g := pl.gain[a.pkg][a.rel]; dropped && pl.queue.Len() > 0 && g < pl.queue[0].gain {
+			heap.Push(&pl.queue, action{gain: g, pkg: a.pkg, rel: a.rel, pair: -1})
+			continue
+		}
+		pl.choose(a.pkg, a.rel)
+		for _, idx := range members {
+			pl.assign(idx, a.rel)
 		}
 	}
+}
+
+// fits reports whether pair idx may move to release rel given the deployment's upgrades
+// already in the plan (stage 3 rule 3); always true before stage 3.
+func (pl *planner) fits(idx, rel int) bool {
+	if pl.rules == nil || pl.rules.expired() {
+		return pl.rules == nil
+	}
+	p := pl.pairs[idx]
+	c := pl.rules.of(p.dep)
+	if pl.fitMemo == nil {
+		pl.fitMemo = make([]fitMemo, len(pl.pairs))
+		for i := range pl.fitMemo {
+			pl.fitMemo[i].rel = -1
+		}
+	}
+	if m := pl.fitMemo[idx]; m.rel == rel && m.moves == len(c.changed) {
+		return m.ok
+	}
+	ok := pl.rules.fits(c, pl.rules.ids[p.pkg], rel)
+	pl.fitMemo[idx] = fitMemo{rel, len(c.changed), ok}
+	return ok
 }
 
 func (pl *planner) phase2(slots int) {

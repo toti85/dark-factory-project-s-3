@@ -34,6 +34,7 @@ type Entry struct {
 	Path   string          `json:"p"`
 	Key    string          `json:"k"`
 	Body   json.RawMessage `json:"b"`
+	Plan   json.RawMessage `json:"r,omitempty"` // the upgrades a stage-3 plan made
 }
 
 // Doc is the export document (§13) and the snapshot content: a reset base, then the

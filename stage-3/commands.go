@@ -339,6 +339,10 @@ func (c *changeCmd) apply(s *State) (int, interface{}) {
 type planCmd struct {
 	dayOf
 	slots int64
+	// recorded is the plan as first made, when replaying the journal: a stage-3 plan may
+	// stop at its deadline, so it is replayed from the record rather than recomputed.
+	recorded []Upgrade
+	made     []Upgrade // the plan this command made
 }
 
 func parsePlan(raw []byte) (cmd Command, err error) {
@@ -353,14 +357,17 @@ func (c *planCmd) apply(s *State) (int, interface{}) {
 		return 409, errBody("already_planned", "this day already has a plan")
 	}
 	var ups []Upgrade
-	switch s.mode {
-	case modeStage1:
+	switch {
+	case c.recorded != nil:
+		ups = c.recorded
+	case s.mode == modeStage1:
 		ups = s.buildPlanStage1(c.day, int(c.slots))
-	case modeStage2:
+	case s.mode == modeStage2:
 		ups = s.buildPlanStage2(c.day, int(c.slots))
 	default:
 		ups = s.buildPlan(c.day, int(c.slots))
 	}
+	c.made = ups
 	s.plans[c.day] = ups
 	list := make([]interface{}, 0, len(ups))
 	for _, u := range ups {
@@ -424,4 +431,37 @@ func (s *State) advisoryJSON(a *Advisory) map[string]interface{} {
 	return s.pkgFields(a.Pkg, map[string]interface{}{"advisory_id": a.ID, "ranges": ranges,
 		"severity": a.Sev, "likelihood": a.Lik, "published_day": a.Published,
 		"exploited_day": exploited})
+}
+
+// planRecord is how a made plan is kept in the journal.
+type planRecord struct {
+	Dep     string `json:"d"`
+	Eco     string `json:"e"`
+	Package string `json:"p"`
+	Version string `json:"v"`
+}
+
+func encodePlan(ups []Upgrade) json.RawMessage {
+	recs := make([]planRecord, 0, len(ups))
+	for _, u := range ups {
+		recs = append(recs, planRecord{u.Dep, u.Pkg.Eco, u.Pkg.Name, u.Version.Text})
+	}
+	out, _ := json.Marshal(recs)
+	return out
+}
+
+func decodePlan(raw json.RawMessage) ([]Upgrade, bool) {
+	var recs []planRecord
+	if json.Unmarshal(raw, &recs) != nil {
+		return nil, false
+	}
+	ups := make([]Upgrade, 0, len(recs))
+	for _, r := range recs {
+		v, ok := parseVersion(r.Eco, r.Version)
+		if !ok || !validEcosystem(r.Eco) {
+			return nil, false
+		}
+		ups = append(ups, Upgrade{Dep: r.Dep, Pkg: Pkg{r.Eco, r.Package}, Version: v})
+	}
+	return ups, true
 }

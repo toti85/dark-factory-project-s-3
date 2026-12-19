@@ -32,14 +32,37 @@ const maxVersionLen = 64
 type Version struct {
 	Eco  string
 	Text string
+	*versionKey
+}
 
+// versionKey is the parsed form a version orders by; versions share it by pointer so
+// they stay cheap to copy.
+type versionKey struct {
 	core    [3]int64   // plain and wren
 	pre     []wrenPart // wren pre-release; nil when absent
 	epoch   int64      // heron and crane
 	release [5]int64   // heron, padded with zeros
 	suffix  int        // heron suffix rank
 	sufNum  int64      // heron suffix number
-	up, rev string     // crane upstream and revision
+	up, rev []craneRun // crane upstream and revision, split into runs
+}
+
+// craneRun is a run of non-digits followed by a run of digits (either may be empty).
+type craneRun struct {
+	text string
+	num  int64
+}
+
+func craneRuns(s string) []craneRun {
+	var runs []craneRun
+	for s != "" {
+		nd := nonDigitRun(s)
+		s = s[len(nd):]
+		dg := digitRun(s)
+		s = s[len(dg):]
+		runs = append(runs, craneRun{nd, runValue(dg)})
+	}
+	return runs
 }
 
 type wrenPart struct {
@@ -52,7 +75,7 @@ func (v Version) String() string { return v.Text }
 
 // parseVersion parses text as a version of eco.
 func parseVersion(eco, text string) (Version, bool) {
-	v := Version{Eco: eco, Text: text}
+	v := Version{Eco: eco, Text: text, versionKey: &versionKey{}}
 	if len(text) == 0 || len(text) > maxVersionLen {
 		return v, false
 	}
@@ -61,11 +84,11 @@ func parseVersion(eco, text string) (Version, bool) {
 	case ecoPlain:
 		v.core, ok = parseCore(text)
 	case ecoWren:
-		ok = parseWren(&v, text)
+		ok = parseWren(v.versionKey, text)
 	case ecoHeron:
-		ok = parseHeron(&v, text)
+		ok = parseHeron(v.versionKey, text)
 	case ecoCrane:
-		ok = parseCrane(&v, text)
+		ok = parseCrane(v.versionKey, text)
 	}
 	return v, ok
 }
@@ -124,7 +147,7 @@ func wrenIdentifiers(s string) ([]string, bool) {
 	return ids, true
 }
 
-func parseWren(v *Version, s string) bool {
+func parseWren(v *versionKey, s string) bool {
 	if i := strings.IndexByte(s, '+'); i >= 0 {
 		if _, ok := wrenIdentifiers(s[i+1:]); !ok {
 			return false
@@ -165,7 +188,7 @@ const (
 	heronPost
 )
 
-func parseHeron(v *Version, s string) bool {
+func parseHeron(v *versionKey, s string) bool {
 	if i := strings.IndexByte(s, '!'); i >= 0 {
 		e, ok := parseNumber(s[:i])
 		if !ok {
@@ -232,7 +255,7 @@ func craneChars(s string) bool {
 	return true
 }
 
-func parseCrane(v *Version, s string) bool {
+func parseCrane(v *versionKey, s string) bool {
 	if i := strings.IndexByte(s, ':'); i >= 0 {
 		e, ok := parseNumber(s[:i])
 		if !ok {
@@ -240,19 +263,24 @@ func parseCrane(v *Version, s string) bool {
 		}
 		v.epoch, s = e, s[i+1:]
 	}
-	v.up, v.rev = s, "0"
+	up, rev := s, "0"
 	if i := strings.IndexByte(s, '-'); i >= 0 {
-		v.up, v.rev = s[:i], s[i+1:]
+		up, rev = s[:i], s[i+1:]
 	}
-	if !craneChars(v.up) || !craneChars(v.rev) {
+	if !craneChars(up) || !craneChars(rev) || up[0] < '0' || up[0] > '9' {
 		return false
 	}
-	return v.up[0] >= '0' && v.up[0] <= '9'
+	v.up, v.rev = craneRuns(up), craneRuns(rev)
+	return true
 }
 
 // cmp returns -1, 0 or 1 as v is older than, the same as, or newer than w (same ecosystem).
 func (v Version) cmp(w Version) int {
-	switch v.Eco {
+	return v.versionKey.cmp(w.Eco, w.versionKey)
+}
+
+func (v *versionKey) cmp(eco string, w *versionKey) int {
+	switch eco {
 	case ecoWren:
 		if c := cmpCore(v.core, w.core); c != 0 {
 			return c
@@ -349,20 +377,24 @@ func craneWeight(s string, i int) int {
 	}
 }
 
-func cmpCranePart(a, b string) int {
-	for a != "" || b != "" {
-		na, nb := nonDigitRun(a), nonDigitRun(b)
-		for i := 0; i < len(na) || i < len(nb); i++ {
-			if c := cmpInt(int64(craneWeight(na, i)), int64(craneWeight(nb, i))); c != 0 {
+// cmpCranePart compares two parts run by run; a part that has ended reads as empty runs.
+func cmpCranePart(a, b []craneRun) int {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y craneRun
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		for j := 0; j < len(x.text) || j < len(y.text); j++ {
+			if c := cmpInt(int64(craneWeight(x.text, j)), int64(craneWeight(y.text, j))); c != 0 {
 				return c
 			}
 		}
-		a, b = a[len(na):], b[len(nb):]
-		da, db := digitRun(a), digitRun(b)
-		if c := cmpInt(runValue(da), runValue(db)); c != 0 {
+		if c := cmpInt(x.num, y.num); c != 0 {
 			return c
 		}
-		a, b = a[len(da):], b[len(db):]
 	}
 	return 0
 }
@@ -394,7 +426,7 @@ type Range struct {
 	Fixed      *Version
 }
 
-func (r Range) contains(v Version) bool {
+func (r *Range) contains(v Version) bool {
 	if r.Introduced != nil && v.cmp(*r.Introduced) < 0 {
 		return false
 	}
