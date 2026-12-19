@@ -1,0 +1,353 @@
+package main
+
+import (
+	"encoding/json"
+	"sort"
+)
+
+// A Command is a validated state-changing request (§12 lists them). apply checks the state
+// the request needs and, when it succeeds, changes the state.
+type Command interface {
+	Day() int64
+	apply(s *State) (int, interface{})
+}
+
+type dayOf struct{ day int64 }
+
+func (d dayOf) Day() int64 { return d.day }
+
+func errBody(code, msg string) interface{} {
+	return map[string]interface{}{"error": map[string]string{"code": code, "message": msg}}
+}
+
+// ---- POST /tokens
+
+type tokenCmd struct {
+	dayOf
+	role, team, token string
+}
+
+func parseToken(raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "role", "team_id", "token", "day")
+	c := &tokenCmd{}
+	if o.has("role") == o.has("team_id") {
+		failf("name exactly one of role and team_id")
+	}
+	if o.has("role") {
+		c.role = o.str("role")
+		if c.role != callerFeed && c.role != callerScanner {
+			failf("role must be feed or scanner")
+		}
+	} else {
+		c.team = o.id("team_id")
+	}
+	c.token = o.nonEmpty("token")
+	c.day = o.day()
+	return c, nil
+}
+
+func (c *tokenCmd) apply(s *State) (int, interface{}) {
+	caller := c.role
+	if c.team != "" {
+		if !s.teams[c.team] {
+			return 404, errBody("not_found", "unknown team")
+		}
+		caller = teamCaller(c.team)
+	}
+	if s.everHeld[c.token] {
+		return 409, errBody("token_taken", "token is or was held")
+	}
+	s.setToken(caller, c.token)
+	out := map[string]interface{}{"day": c.day}
+	if c.team != "" {
+		out["team_id"] = c.team
+	} else {
+		out["role"] = c.role
+	}
+	return 200, map[string]interface{}{"token": out}
+}
+
+// ---- POST /releases
+
+type releaseCmd struct {
+	dayOf
+	pkg     string
+	version Version
+}
+
+func parseRelease(raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "package", "version", "day")
+	return &releaseCmd{pkg: o.pkg("package"), version: o.version("version"), dayOf: dayOf{o.day()}}, nil
+}
+
+func (c *releaseCmd) apply(s *State) (int, interface{}) {
+	if s.released(c.pkg, c.version) {
+		return 409, errBody("already_released", "already released")
+	}
+	s.addRelease(c.pkg, c.version)
+	return 201, map[string]interface{}{"release": map[string]interface{}{
+		"package": c.pkg, "version": c.version.String(), "day": c.day}}
+}
+
+// ---- POST /advisories
+
+type advisoryCmd struct {
+	dayOf
+	adv Advisory
+}
+
+func parseAdvisory(raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "advisory_id", "package", "ranges", "severity", "likelihood", "day")
+	a := Advisory{ID: o.id("advisory_id"), Pkg: o.pkg("package"),
+		Sev: o.int("severity", 0, 100), Lik: o.int("likelihood", 0, 1000)}
+	items := o.array("ranges")
+	if len(items) < 1 || len(items) > 10 {
+		failf("ranges must hold 1 to 10 ranges")
+	}
+	for _, it := range items {
+		ro := asObject(it, "range")
+		ro.only("range", "introduced", "fixed")
+		var r Range
+		for _, bound := range []struct {
+			name string
+			dst  **Version
+		}{{"introduced", &r.Introduced}, {"fixed", &r.Fixed}} {
+			rv := ro.raw(bound.name)
+			if !isNull(rv) {
+				v := toVersion(rv, bound.name)
+				*bound.dst = &v
+			}
+		}
+		if r.Introduced != nil && r.Fixed != nil && r.Introduced.cmp(*r.Fixed) >= 0 {
+			failf("introduced must be older than fixed")
+		}
+		a.Ranges = append(a.Ranges, r)
+	}
+	a.Published = o.day()
+	return &advisoryCmd{adv: a, dayOf: dayOf{a.Published}}, nil
+}
+
+func (c *advisoryCmd) apply(s *State) (int, interface{}) {
+	if s.advs[c.adv.ID] != nil {
+		return 409, errBody("already_exists", "advisory exists")
+	}
+	a := c.adv
+	s.addAdvisory(&a)
+	return 201, map[string]interface{}{"advisory": advisoryJSON(&a)}
+}
+
+// ---- POST /advisories/{id}/exploited
+
+type exploitedCmd struct {
+	dayOf
+	adv string
+}
+
+func parseExploited(adv string, raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "day")
+	return &exploitedCmd{adv: adv, dayOf: dayOf{o.day()}}, nil
+}
+
+func (c *exploitedCmd) apply(s *State) (int, interface{}) {
+	a := s.advs[c.adv]
+	if a.Exploited != nil {
+		return 409, errBody("already_exploited", "advisory already flagged")
+	}
+	d := c.day
+	a.Exploited = &d
+	return 200, map[string]interface{}{"advisory": advisoryJSON(a)}
+}
+
+// ---- POST /deployments/{id}/scans
+
+type scanCmd struct {
+	dayOf
+	dep string
+	run map[string]Version
+}
+
+func parseScan(dep string, raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "day", "packages")
+	c := &scanCmd{dep: dep, run: map[string]Version{}}
+	for _, it := range o.array("packages") {
+		p := asObject(it, "package entry")
+		p.only("package entry", "package", "version")
+		name := p.pkg("package")
+		if _, dup := c.run[name]; dup {
+			failf("package %q listed twice", name)
+		}
+		c.run[name] = p.version("version")
+	}
+	c.day = o.day()
+	return c, nil
+}
+
+func (c *scanCmd) apply(s *State) (int, interface{}) {
+	names := make([]string, 0, len(c.run))
+	for p := range c.run {
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	for _, p := range names {
+		if !s.released(p, c.run[p]) {
+			return 409, errBody("unknown_release", p+" "+c.run[p].String()+" is not released")
+		}
+	}
+	d := s.deps[c.dep]
+	run := make(map[string]Version, len(c.run))
+	for p, v := range c.run {
+		run[p] = v
+	}
+	s.applyScan(d, run, c.day)
+	return 200, map[string]interface{}{"deployment": deploymentJSON(d)}
+}
+
+// ---- POST /deployments/{id}/changes
+
+type changeCmd struct {
+	dayOf
+	dep     string
+	crit    *int64
+	windows []int64
+}
+
+func parseChange(dep string, raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "day", "criticality", "windows")
+	c := &changeCmd{dep: dep}
+	if !o.has("criticality") && !o.has("windows") {
+		failf("a change carries criticality or windows")
+	}
+	if o.has("criticality") {
+		v := o.int("criticality", 1, 5)
+		c.crit = &v
+	}
+	if o.has("windows") {
+		c.windows = o.windows("windows")
+	}
+	c.day = o.day()
+	return c, nil
+}
+
+func (c *changeCmd) apply(s *State) (int, interface{}) {
+	d := s.deps[c.dep]
+	if c.crit != nil {
+		d.Crit = *c.crit
+	}
+	if c.windows != nil {
+		d.Windows = append([]int64(nil), c.windows...)
+	}
+	return 200, map[string]interface{}{"deployment": deploymentJSON(d)}
+}
+
+// ---- POST /plans
+
+type planCmd struct {
+	dayOf
+	slots int64
+}
+
+func parsePlan(raw []byte) (cmd Command, err error) {
+	defer catchInvalid(&err)
+	o := asObject(raw, "body")
+	o.only("body", "day", "slots")
+	return &planCmd{slots: o.int("slots", 0, 1000), dayOf: dayOf{o.day()}}, nil
+}
+
+func (c *planCmd) apply(s *State) (int, interface{}) {
+	if _, done := s.plans[c.day]; done {
+		return 409, errBody("already_planned", "this day already has a plan")
+	}
+	ups := s.buildPlan(c.day, int(c.slots))
+	s.plans[c.day] = ups
+	list := make([]interface{}, 0, len(ups))
+	for _, u := range ups {
+		list = append(list, map[string]interface{}{
+			"deployment_id": u.Dep, "package": u.Pkg, "version": u.Version.String()})
+	}
+	return 201, map[string]interface{}{"plan": map[string]interface{}{
+		"day": c.day, "slots": c.slots, "upgrades": list}}
+}
+
+// execute runs a validated command for caller under key (§12, §3): a repeat returns the
+// stored response, otherwise the stale check and the command run and the outcome is stored.
+// logged reports whether the state changed and the request must be journaled.
+func (s *State) execute(caller, path, key string, raw []byte, cmd Command) (status int, resp []byte, logged bool) {
+	canon, _ := canonical(raw)
+	if st := s.idem[caller][key]; st != nil {
+		if st.Path == path && st.Body == canon {
+			return st.Status, st.Resp, false
+		}
+		out, _ := json.Marshal(errBody("idempotency_key_reuse", "key used with another request"))
+		return 409, out, false
+	}
+	var body interface{}
+	if cmd.Day() < s.highestDay {
+		status, body = 409, errBody("stale_time", "day is before the highest accepted day")
+	} else {
+		status, body = cmd.apply(s)
+		if status == 200 || status == 201 {
+			s.highestDay = cmd.Day()
+		}
+	}
+	resp, _ = json.Marshal(body)
+	if s.idem[caller] == nil {
+		s.idem[caller] = map[string]*Stored{}
+	}
+	s.idem[caller][key] = &Stored{Path: path, Body: canon, Status: status, Resp: resp}
+	return status, resp, true
+}
+
+// ---- JSON views
+
+func advisoryJSON(a *Advisory) map[string]interface{} {
+	ranges := make([]interface{}, 0, len(a.Ranges))
+	for _, r := range a.Ranges {
+		ranges = append(ranges, map[string]interface{}{
+			"introduced": versionPtrJSON(r.Introduced), "fixed": versionPtrJSON(r.Fixed)})
+	}
+	var exploited interface{}
+	if a.Exploited != nil {
+		exploited = *a.Exploited
+	}
+	return map[string]interface{}{"advisory_id": a.ID, "package": a.Pkg, "ranges": ranges,
+		"severity": a.Sev, "likelihood": a.Lik, "published_day": a.Published,
+		"exploited_day": exploited}
+}
+
+func deploymentJSON(d *Deployment) map[string]interface{} {
+	names := make([]string, 0, len(d.Run))
+	for p := range d.Run {
+		names = append(names, p)
+	}
+	sort.Strings(names)
+	pkgs := make([]interface{}, 0, len(names))
+	for _, p := range names {
+		pkgs = append(pkgs, map[string]interface{}{"package": p, "version": d.Run[p].String()})
+	}
+	var last interface{}
+	if d.LastScan != nil {
+		last = *d.LastScan
+	}
+	return map[string]interface{}{"deployment_id": d.ID, "team_id": d.Team,
+		"criticality": d.Crit, "windows": d.Windows, "packages": pkgs, "last_scan_day": last}
+}
+
+func (s *State) exposureJSON(e *Exposure) map[string]interface{} {
+	a := s.advs[e.Adv]
+	return map[string]interface{}{"deployment_id": e.Dep, "advisory_id": e.Adv,
+		"package": a.Pkg, "version": s.deps[e.Dep].Run[a.Pkg].String(),
+		"opened_day": e.Opened, "fix_by": e.FixBy, "exploited": a.Exploited != nil,
+		"overdue": s.highestDay > e.FixBy}
+}
