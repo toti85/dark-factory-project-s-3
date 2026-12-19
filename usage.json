@@ -1,0 +1,24 @@
+{
+  "workspace": "/home/sagent/work/dark-factory",
+  "sessions": 3,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 1166,
+      "cache_write": 1124091,
+      "cache_read": 219633812,
+      "output": 600383,
+      "first": "2026-12-19T17:29:04.951Z",
+      "last": "2026-12-19T20:45:21.249Z",
+      "sessions": 2
+    },
+    "claude-sonnet-5-5": {
+      "input": 2074,
+      "cache_write": 564493,
+      "cache_read": 236598427,
+      "output": 146027,
+      "first": "2026-12-19T17:28:40.364Z",
+      "last": "2026-12-19T20:52:39.829Z",
+      "sessions": 1
+    }
+  }
+}
