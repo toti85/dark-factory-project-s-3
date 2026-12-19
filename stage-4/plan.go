@@ -433,7 +433,7 @@ func (b *phaseB) hasOpenExposure(d *Deployment, x Pkg) bool {
 // counts reports whether d's exposure to a is open and not accepted on the plan's day:
 // one rule 4 asks to close (stage 4).
 func (b *phaseB) counts(d *Deployment, a *Advisory) bool {
-	if _, open := b.s.exposures[d.ID][a.Index]; !open {
+	if _, open := b.s.exposures[d.ID].opened(a.Index); !open {
 		return false
 	}
 	_, accepted := b.s.acceptedUntil(d.ID, a.Index, b.day)

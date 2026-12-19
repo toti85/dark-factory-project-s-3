@@ -362,7 +362,7 @@ func (c *acceptanceCmd) apply(s *State) (int, interface{}) {
 	if a == nil {
 		return 409, errBody("not_exposed", "the deployment has no open exposure to the advisory")
 	}
-	if _, open := s.exposures[d.ID][a.Index]; !open {
+	if _, open := s.exposures[d.ID].opened(a.Index); !open {
 		return 409, errBody("not_exposed", "the deployment has no open exposure to the advisory")
 	}
 	if s.accepts[d.ID] == nil {

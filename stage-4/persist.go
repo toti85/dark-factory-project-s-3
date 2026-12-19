@@ -12,7 +12,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 )
 
@@ -56,6 +55,10 @@ type Doc struct {
 	lines     [][]byte        // each Log entry's line, when parsed
 	converted bool            // read from an earlier service's export
 	sum       hash.Hash       // the checksum's running hash after Log, when parsed
+	// pending decodes Log in the background (parseOwnDoc); verify waits for it and checks
+	// the checksum. A document built here (newDoc) has neither and needs no check.
+	pending *decodedLog
+	verify  func() error
 }
 
 // stage2Doc and stage1Doc are the export documents of the earlier services.
@@ -227,47 +230,29 @@ func parseOwnDoc(raw []byte, format string) (*Doc, error) {
 	if (format == exportFormat) != (shell.Stage3 != nil) {
 		return nil, errNotOurs
 	}
-	n := len(shell.Log)
 	d := &Doc{Format: shell.Format, Base: shell.Base, Stage1: shell.Stage1, Stage2: shell.Stage2,
-		Stage3: shell.Stage3, Log: make([]Entry, n), Checksum: shell.Checksum, lines: make([][]byte, n)}
-	hashed := make([][]byte, n)
-	failed := make([]bool, n)
-	workers := runtime.GOMAXPROCS(0)
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := w; i < n; i += workers {
-				if json.Unmarshal(shell.Log[i], &d.Log[i]) != nil {
-					failed[i] = true
-					continue
-				}
-				d.lines[i] = entryLine(d.Log[i])
-				if d.Log[i].Body != nil {
-					hashed[i] = hashLine(d.Log[i])
-				} else {
-					hashed[i] = d.lines[i]
-				}
-			}
-		}(w)
-	}
-	wg.Wait()
-	earlier := d.earlier()
-	if format != exportFormat {
-		earlier = earlier[:2]
-	}
-	h := docHash(format, d.Base, earlier...)
-	for i := range hashed {
-		if failed[i] {
-			return nil, errNotOurs
+		Stage3: shell.Stage3, Checksum: shell.Checksum}
+	d.pending = decodeLog(nil, shell.Log)
+	d.Log = d.pending.entries
+	d.verify = func() error {
+		d.pending.wait()
+		earlier := d.earlier()
+		if format != exportFormat {
+			earlier = earlier[:2]
 		}
-		addLine(h, hashed[i])
+		h := docHash(format, d.Base, earlier...)
+		for i, line := range d.pending.hashed {
+			if d.pending.failed[i] {
+				return errNotOurs
+			}
+			addLine(h, line)
+		}
+		if hex.EncodeToString(h.Sum(nil)) != d.Checksum {
+			return errNotOurs
+		}
+		d.lines, d.sum = d.pending.lines, h
+		return nil
 	}
-	if hex.EncodeToString(h.Sum(nil)) != d.Checksum {
-		return nil, errNotOurs
-	}
-	d.sum = h
 	return d, nil
 }
 
@@ -282,6 +267,9 @@ func parseDoc(raw []byte) (*Doc, error) {
 		return parseOwnDoc(raw, exportFormat)
 	case stage3Format:
 		d, err := parseOwnDoc(raw, stage3Format)
+		if err == nil {
+			err = d.verify()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -363,6 +351,9 @@ func (st *Store) readSnapshot() (*Doc, int64, error) {
 		return nil, 0, fmt.Errorf("snapshot unreadable: %v", err)
 	}
 	doc, err := parseDoc(sf.Doc)
+	if err == nil && doc.verify != nil {
+		err = doc.verify()
+	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("snapshot unreadable: %v", err)
 	}

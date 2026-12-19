@@ -30,7 +30,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	open := s.exposures[d.ID]
 	// An exposure accepted on the plan's day is not one rule 4 asks to close (stage 4).
 	counts := func(a *Advisory) bool {
-		if _, isOpen := open[a.Index]; !isOpen {
+		if _, isOpen := open.opened(a.Index); !isOpen {
 			return false
 		}
 		_, accepted := s.acceptedUntil(d.ID, a.Index, day)
@@ -57,7 +57,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	var closedAll int64
 	for ai, a := range s.advsByPkg[p] {
 		var w int64
-		opened, isOpen := open[a.Index]
+		opened, isOpen := open.opened(a.Index)
 		if isOpen {
 			w = s.weight(&Exposure{Dep: d.ID, Adv: a.ID, Opened: opened}, day)
 			closedAll += w

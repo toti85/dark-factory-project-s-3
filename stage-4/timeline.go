@@ -78,13 +78,13 @@ func (s *State) advisoryChanged(a *Advisory, day int64) {
 	s.advEvents = append(s.advEvents, advEvent{at: s.now(day), adv: a})
 	for _, id := range s.depOrder {
 		d := s.deps[id]
-		_, was := s.exposures[d.ID][a.Index]
+		_, was := s.exposures[d.ID].opened(a.Index)
 		now := holds(a, d.RunList, s.now(day))
 		switch {
 		case now && !was:
 			s.openExposure(d.ID, a, day)
 		case !now && was:
-			delete(s.exposures[d.ID], a.Index)
+			s.exposures[d.ID] = s.exposures[d.ID].without(a.Index)
 		default:
 			continue
 		}
@@ -113,20 +113,17 @@ func (s *State) acceptedUntil(dep string, adv int32, day int64) (int64, bool) {
 type expState struct {
 	run      runList
 	lastScan *int64
-	open     map[int32]int64
+	open     openSet
 }
 
 // stateBefore is the deployment's state at the end of the day before f, from its history,
 // and the position of the first history entry dated f or later.
 func (d *Deployment) stateBefore(f int64) (expState, int) {
 	i := sort.Search(len(d.History), func(i int) bool { return d.History[i].Day >= f })
-	st := expState{open: map[int32]int64{}}
+	var st expState
 	if i > 0 {
 		e := d.History[i-1]
-		st.run, st.lastScan = e.Run, e.LastScan
-		for _, o := range e.Open {
-			st.open[o.adv] = o.opened
-		}
+		st.run, st.lastScan, st.open = e.Run, e.LastScan, e.Open
 	}
 	return st, i
 }
@@ -176,30 +173,22 @@ func (s *State) simulate(d *Deployment, st expState, f, last int64, include func
 				st.run = sc.run
 				scanDay := sc.at.day
 				st.lastScan = &scanDay
-				next := make(map[int32]int64, len(st.open))
+				var holds []int32
 				for _, r := range st.run {
-					s.eachCovering(r, sc.at, func(a *Advisory) {
-						if opened, was := st.open[a.Index]; was {
-							next[a.Index] = opened
-						} else {
-							next[a.Index] = day
-						}
-					})
+					s.eachCovering(r, sc.at, func(a *Advisory) { holds = append(holds, a.Index) })
 				}
-				st.open = next
+				st.open = st.open.after(holds, day)
 				changed = true
 				continue
 			}
 			ev := events[0]
 			events = events[1:]
-			_, was := st.open[ev.adv.Index]
+			_, was := st.open.opened(ev.adv.Index)
 			if now := holds(ev.adv, st.run, ev.at); now && !was {
-				st.open = copyOpen(st.open)
-				st.open[ev.adv.Index] = day
+				st.open = st.open.with(ev.adv.Index, day)
 				changed = true
 			} else if !now && was {
-				st.open = copyOpen(st.open)
-				delete(st.open, ev.adv.Index)
+				st.open = st.open.without(ev.adv.Index)
 				changed = true
 			}
 		}
@@ -233,22 +222,6 @@ func (s *State) eachCovering(r runned, m moment, f func(a *Advisory)) {
 	}
 }
 
-func copyOpen(m map[int32]int64) map[int32]int64 {
-	out := make(map[int32]int64, len(m)+1)
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func openList(m map[int32]int64) []openRef {
-	out := make([]openRef, 0, len(m))
-	for adv, opened := range m {
-		out = append(out, openRef{adv: adv, opened: opened})
-	}
-	return out
-}
-
 // recompute works d's history out again from day f on, after a late scan dated f, and
 // sets what d runs and its open exposures now from the result.
 func (s *State) recompute(d *Deployment, f int64) {
@@ -266,12 +239,12 @@ func (s *State) recompute(d *Deployment, f int64) {
 			was = old[j-1] // criticality and windows are never late: keep them
 		}
 		rebuilt = append(rebuilt, DeploymentAt{Day: day, Crit: was.Crit, Windows: was.Windows,
-			Run: st.run, LastScan: st.lastScan, Open: openList(st.open)})
+			Run: st.run, LastScan: st.lastScan, Open: st.open})
 		final = st
 	})
 	d.History = append(old[:from:from], rebuilt...)
 	d.RunList, d.LastScan = final.run, final.lastScan
-	s.exposures[d.ID] = copyOpen(final.open)
+	s.exposures[d.ID] = final.open
 	d.Run = make(map[Pkg]Version, len(d.RunList))
 	for _, r := range d.RunList {
 		d.Run[r.Pkg] = r.V

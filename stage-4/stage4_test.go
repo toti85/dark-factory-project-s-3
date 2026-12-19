@@ -259,8 +259,8 @@ func historyOf(s *State, d *Deployment, highest int64) string {
 		out = append(out, entry{e.Day, run, last, open})
 	}
 	var now [][2]int64
-	for adv, opened := range s.exposures[d.ID] {
-		now = append(now, [2]int64{int64(adv), opened})
+	for _, o := range s.exposures[d.ID] {
+		now = append(now, [2]int64{int64(o.adv), o.opened})
 	}
 	sort.Slice(now, func(i, j int) bool { return now[i][0] < now[j][0] })
 	b, _ := json.Marshal(struct {

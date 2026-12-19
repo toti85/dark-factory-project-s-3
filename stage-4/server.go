@@ -10,7 +10,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -45,7 +44,7 @@ func newServer(store *Store, doc *Doc, journal []Entry) (*Server, error) {
 		doc = newDoc(emptyBase(), nil, nil, nil, nil)
 	}
 	log := append(append([]Entry(nil), doc.Log...), journal...)
-	st, err := rebuild(doc, log)
+	st, err := rebuild(doc, journal)
 	if err != nil {
 		return nil, err
 	}
@@ -99,11 +98,11 @@ func (srv *Server) appendLog(line []byte, e Entry) {
 }
 
 // rebuild replays the commands of a stage-1, a stage-2 and a stage-3 service from doc, then
-// this service's (entries), each in its own mode, onto the reset base. The past before the
+// this service's (doc's log, then journal), each in its own mode, onto the reset base. The past before the
 // stage-3 commands is not recorded, so as_of may not go below the highest day reached by
 // then; and the past before this service's commands was not known by moment, so late
 // scans and known may not go below the highest day reached before them.
-func rebuild(doc *Doc, entries []Entry) (*State, error) {
+func rebuild(doc *Doc, journal []Entry) (*State, error) {
 	b := &ResetBody{}
 	if !isNull(doc.Base) {
 		var err error
@@ -123,27 +122,37 @@ func rebuild(doc *Doc, entries []Entry) (*State, error) {
 		if part.mode == modeStage3 {
 			st.asOfFloor = st.highestDay
 		}
-		if err := replay(st, part.entries); err != nil {
+		if err := replay(st, decodeLog(part.entries, nil)); err != nil {
 			return nil, err
 		}
 	}
 	st.mode = modeStage4
 	st.knownFloor = st.highestDay
-	if err := replay(st, entries); err != nil {
+	log := doc.pending // being decoded in the background while the replay runs
+	if log == nil {
+		log = decodeLog(doc.Log, nil)
+	}
+	if err := replay(st, log); err != nil {
+		return nil, err
+	}
+	if err := replay(st, decodeLog(journal, nil)); err != nil {
 		return nil, err
 	}
 	return st, nil
 }
 
-func replay(st *State, entries []Entry) error {
+func replay(st *State, log *decodedLog) error {
 	st.replaying = true
 	defer func() { st.replaying = false }()
-	scans := decodeScans(entries)
-	for i, e := range entries {
+	for i := 0; i < log.len(); i++ {
+		e, scan, ok := log.at(i)
+		if !ok {
+			return &invalid{"log entry is unreadable"}
+		}
 		if !postAllowed(e.Path, e.Caller) {
 			return &invalid{"log entry by a caller that may not make it"}
 		}
-		cmd, status, msg := scans[i], 0, ""
+		cmd, status, msg := scan, 0, ""
 		if e.Scan != "" && (cmd == nil || st.deps[cmd.(*scanCmd).dep] == nil) {
 			return &invalid{"log entry has an unreadable scan"}
 		}
@@ -629,7 +638,10 @@ func (srv *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	srv.state, srv.log = nil, nil
-	st, err := rebuild(doc, doc.Log)
+	st, err := rebuild(doc, nil)
+	if err == nil && doc.verify != nil {
+		err = doc.verify() // the checksum, once the log the replay used is decoded
+	}
 	if err != nil {
 		srv.restore() // what is on disk is everything acknowledged
 		writeError(w, 422, "validation_failed", "export does not replay: "+err.Error())
@@ -648,7 +660,7 @@ func (srv *Server) restore() {
 	doc, journal, err := srv.store.readBack()
 	if err == nil {
 		var st *State
-		if st, err = rebuild(doc, append(doc.Log, journal...)); err == nil {
+		if st, err = rebuild(doc, journal); err == nil {
 			srv.install(doc, append(doc.Log, journal...), st)
 			return
 		}
@@ -722,36 +734,4 @@ func entryDigest(e Entry) ([32]byte, bool) {
 	}
 	copy(d[:], b)
 	return d, true
-}
-
-// decodeScans decodes the journaled scans among entries in parallel: they are most of a
-// long journal, and decoding needs no state. Other entries are left nil.
-func decodeScans(entries []Entry) []Command {
-	out := make([]Command, len(entries))
-	workers := runtime.GOMAXPROCS(0)
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func(w int) {
-			defer wg.Done()
-			for i := w; i < len(entries); i += workers {
-				segs := strings.Split(strings.Trim(entries[i].Path, "/"), "/")
-				if len(segs) != 3 || segs[0] != "deployments" || segs[2] != "scans" {
-					continue
-				}
-				var cmd Command
-				var err error
-				if entries[i].Scan != "" {
-					cmd, err = decodeScan(segs[1], entries[i].Scan)
-				} else {
-					cmd, err = parseJournaledScan(segs[1], entries[i].Body)
-				}
-				if err == nil {
-					out[i] = cmd
-				}
-			}
-		}(w)
-	}
-	wg.Wait()
-	return out
 }

@@ -233,7 +233,7 @@ func bruteSet(s *State, d *Deployment, planned map[Pkg]Version, groups map[strin
 					cost++
 				}
 				for _, a := range s.advsByPkg[p] {
-					if _, open := s.exposures[d.ID][a.Index]; open && !rangesContain(a.Ranges, v) {
+					if _, open := s.exposures[d.ID].opened(a.Index); open && !rangesContain(a.Ranges, v) {
 						closes = true
 					}
 				}

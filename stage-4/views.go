@@ -100,15 +100,15 @@ func (v *fleetView) deployment(d *Deployment) DeploymentAt {
 // no particular order, without allocating per exposure.
 func (v *fleetView) eachOpen(depID string, f func(a *Advisory, opened int64)) {
 	if v.current {
-		for i, opened := range v.s.exposures[depID] {
-			f(v.s.advList[i], opened)
+		for _, o := range v.s.exposures[depID] {
+			f(v.s.advList[o.adv], o.opened)
 		}
 		return
 	}
 	d := v.s.deps[depID]
 	if st, affected := v.knownState(d); affected {
-		for adv, opened := range st.open {
-			f(v.s.advList[adv], opened)
+		for _, o := range st.open {
+			f(v.s.advList[o.adv], o.opened)
 		}
 		return
 	}

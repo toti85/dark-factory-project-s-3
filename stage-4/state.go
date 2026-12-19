@@ -1,6 +1,9 @@
 package main
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // Caller identities. Teams are "team:<team_id>".
 const (
@@ -51,7 +54,7 @@ type DeploymentAt struct {
 	Windows  []int64
 	Run      runList
 	LastScan *int64
-	Open     []openRef // in no particular order
+	Open     openSet
 }
 
 // runList is what a deployment runs, in package order: a compact form for history.
@@ -116,12 +119,7 @@ func (s *State) settle() {
 		if !d.unsettled {
 			continue // rebuilt since (recompute)
 		}
-		m := s.exposures[d.ID]
-		open := make([]openRef, 0, len(m))
-		for i, opened := range m {
-			open = append(open, openRef{adv: i, opened: opened})
-		}
-		d.History[len(d.History)-1].Open = open
+		d.History[len(d.History)-1].Open = s.exposures[d.ID] // never modified: shared
 		d.unsettled = false
 	}
 	s.unsettled = s.unsettled[:0]
@@ -237,7 +235,7 @@ type State struct {
 	releases   map[Pkg][]Release // sorted ascending; no two are the same version
 	advs       map[string]*Advisory
 	advsByPkg  map[Pkg][]*Advisory
-	exposures  map[string]map[int32]int64   // deployment -> advisory index -> opening day of the open exposure
+	exposures  map[string]openSet           // deployment -> its open exposures
 	advList    []*Advisory                  // advisories in publication order
 	unsettled  []*Deployment                // deployments whose latest entry awaits settle
 	contains   map[*versionKey]containsMemo // see containing
@@ -285,7 +283,7 @@ func newState(base *ResetBody) *State {
 		releases:   map[Pkg][]Release{},
 		advs:       map[string]*Advisory{},
 		advsByPkg:  map[Pkg][]*Advisory{},
-		exposures:  map[string]map[int32]int64{},
+		exposures:  map[string]openSet{},
 		contains:   map[*versionKey]containsMemo{},
 		pkgRev:     map[Pkg]int{},
 		pkgRevised: map[Pkg]bool{},
@@ -369,12 +367,7 @@ func (s *State) release(p Pkg, v Version) *Release {
 }
 
 func (s *State) openExposure(dep string, a *Advisory, day int64) {
-	m := s.exposures[dep]
-	if m == nil {
-		m = map[int32]int64{}
-		s.exposures[dep] = m
-	}
-	m[a.Index] = day
+	s.exposures[dep] = s.exposures[dep].with(a.Index, day)
 }
 
 func (s *State) addAdvisory(a *Advisory) {
@@ -409,27 +402,68 @@ func (s *State) applyScan(d *Deployment, run map[Pkg]Version, order []Pkg, day i
 	d.Scans = append(d.Scans, scanRec{at: s.now(day), run: d.RunList})
 	defer s.record(d, day, true)
 	// Packages are distinct and an advisory names one package, so no advisory repeats.
-	var holds []*Advisory
+	var holds []int32
 	for p, v := range run {
-		holds = append(holds, s.containing(p, v)...)
-	}
-	m := s.exposures[d.ID]
-	if m == nil {
-		m = make(map[int32]int64, len(holds))
-		s.exposures[d.ID] = m
-	}
-	s.scanMark++
-	for _, a := range holds {
-		a.mark = s.scanMark
-		if _, held := m[a.Index]; !held {
-			m[a.Index] = day
-		} // an exposure that still holds stays the same exposure
-	}
-	for i := range m {
-		if s.advList[i].mark != s.scanMark {
-			delete(m, i)
+		for _, a := range s.containing(p, v) {
+			holds = append(holds, a.Index)
 		}
 	}
+	s.exposures[d.ID] = s.exposures[d.ID].after(holds, day)
+}
+
+// after is the set once exactly the advisories holds (indices, any order) hold, from an
+// event on day: one that held before keeps its opening day, a new one opens on day.
+func (o openSet) after(holds []int32, day int64) openSet {
+	slices.Sort(holds)
+	now := make(openSet, len(holds))
+	j := 0
+	for i, adv := range holds {
+		for j < len(o) && o[j].adv < adv {
+			j++
+		}
+		if j < len(o) && o[j].adv == adv {
+			now[i] = o[j] // still holds: the same exposure
+		} else {
+			now[i] = openRef{adv: adv, opened: day}
+		}
+	}
+	return now
+}
+
+// openSet is a deployment's open exposures in advisory index order. A set is never
+// modified once made, so history entries share it.
+type openSet []openRef
+
+func (o openSet) find(adv int32) int {
+	return sort.Search(len(o), func(i int) bool { return o[i].adv >= adv })
+}
+
+// opened is the opening day of the exposure to adv, if open.
+func (o openSet) opened(adv int32) (int64, bool) {
+	if i := o.find(adv); i < len(o) && o[i].adv == adv {
+		return o[i].opened, true
+	}
+	return 0, false
+}
+
+// with is the set with the exposure to adv open since day.
+func (o openSet) with(adv int32, day int64) openSet {
+	i := o.find(adv)
+	out := make(openSet, 0, len(o)+1)
+	out = append(append(append(out, o[:i]...), openRef{adv, day}), o[i:]...)
+	if i < len(o) && o[i].adv == adv {
+		out = append(out[:i+1], o[i+1:]...) // replaced
+	}
+	return out
+}
+
+// without is the set with the exposure to adv closed.
+func (o openSet) without(adv int32) openSet {
+	i := o.find(adv)
+	if i == len(o) || o[i].adv != adv {
+		return o
+	}
+	return append(append(make(openSet, 0, len(o)-1), o[:i]...), o[i+1:]...)
 }
 
 // containing lists the advisories of p that cover v now: not withdrawn, v inside their
