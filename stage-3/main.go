@@ -18,6 +18,7 @@ func main() {
 	if dir == "" {
 		dir = "/data"
 	}
+	fitToQuota()
 	// The container has 3 GiB: let the collector work harder well before that, rather than
 	// let garbage grow the heap toward it.
 	debug.SetMemoryLimit(2 << 30)

@@ -665,7 +665,7 @@ func entryDigest(e Entry) ([32]byte, bool) {
 // long journal, and decoding needs no state. Other entries are left nil.
 func decodeScans(entries []Entry) []Command {
 	out := make([]Command, len(entries))
-	workers := runtime.NumCPU()
+	workers := runtime.GOMAXPROCS(0)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)

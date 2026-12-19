@@ -233,7 +233,7 @@ func parseOwnDoc(raw []byte) (*Doc, error) {
 		Log: make([]Entry, n), Checksum: shell.Checksum, lines: make([][]byte, n)}
 	hashed := make([][]byte, n)
 	failed := make([]bool, n)
-	workers := runtime.NumCPU()
+	workers := runtime.GOMAXPROCS(0)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
