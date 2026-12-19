@@ -1,0 +1,471 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+// Server serialises state changes behind one lock; a change is journaled durably before
+// the lock is released, so no reader sees, and no response reports, an unsaved change.
+type Server struct {
+	mu     sync.RWMutex
+	store  *Store
+	state  *State
+	base   json.RawMessage
+	stage1 []Entry // commands run by an imported stage-1 service
+	stage2 []Entry // commands run by an imported stage-2 service
+	log    []Entry
+
+	memoMu    sync.Mutex                       // guards summaries; readers share the state lock
+	summaries map[int64]map[string]interface{} // past days' summaries of the current state
+}
+
+// emptyBase is the base before the first reset: no callers and no deployments.
+func emptyBase() json.RawMessage { return json.RawMessage("null") }
+
+func newServer(store *Store, doc *Doc, journal []Entry) (*Server, error) {
+	srv := &Server{store: store, summaries: map[int64]map[string]interface{}{}}
+	if doc == nil {
+		doc = newDoc(emptyBase(), nil, nil, nil)
+	}
+	log := append(append([]Entry(nil), doc.Log...), journal...)
+	st, err := rebuild(doc.Base, doc.Stage1, doc.Stage2, log)
+	if err != nil {
+		return nil, err
+	}
+	srv.state, srv.base, srv.stage1, srv.stage2, srv.log = st, doc.Base, doc.Stage1, doc.Stage2, log
+	return srv, nil
+}
+
+// rebuild replays the commands of a stage-1 service, of a stage-2 service, then this
+// service's, each in its own mode, onto a reset base. The past before this service's
+// commands is not recorded, so as_of may not go below the highest day reached by then.
+func rebuild(base json.RawMessage, stage1, stage2, entries []Entry) (*State, error) {
+	b := &ResetBody{}
+	if !isNull(base) {
+		var err error
+		if b, err = parseReset(base); err != nil {
+			return nil, err
+		}
+	}
+	st := newState(b)
+	for _, part := range []struct {
+		mode    int
+		entries []Entry
+	}{{modeStage1, stage1}, {modeStage2, stage2}} {
+		st.mode = part.mode
+		if err := replay(st, part.entries); err != nil {
+			return nil, err
+		}
+	}
+	st.mode = modeStage3
+	st.asOfFloor = st.highestDay
+	if err := replay(st, entries); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func replay(st *State, entries []Entry) error {
+	for _, e := range entries {
+		if !postAllowed(e.Path, e.Caller) {
+			return &invalid{"log entry by a caller that may not make it"}
+		}
+		cmd, status, msg := parseCommand(st, e.Caller, e.Path, e.Body)
+		if cmd == nil {
+			return &invalid{"log entry refused: " + strconv.Itoa(status) + " " + msg}
+		}
+		if _, _, logged := st.execute(e.Caller, e.Path, e.Key, e.Body, cmd); !logged {
+			return &invalid{"log entry is a repeat"}
+		}
+	}
+	return nil
+}
+
+// parseCommand resolves path ids and validates the body of a state-changing request.
+// On failure cmd is nil and status/msg describe the refusal.
+func parseCommand(st *State, caller, path string, raw []byte) (cmd Command, status int, msg string) {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	var err error
+	switch {
+	case len(segs) == 1 && segs[0] == "tokens":
+		cmd, err = parseToken(raw)
+	case len(segs) == 1 && segs[0] == "releases":
+		cmd, err = parseRelease(raw)
+	case len(segs) == 1 && segs[0] == "advisories":
+		cmd, err = parseAdvisory(raw)
+	case len(segs) == 1 && segs[0] == "plans":
+		cmd, err = parsePlan(raw)
+	case len(segs) == 1 && segs[0] == "yanks" && st.mode >= modeStage2:
+		cmd, err = parseYank(raw)
+	case len(segs) == 1 && segs[0] == "freezes" && st.mode >= modeStage2:
+		cmd, err = parseFreeze(caller, raw)
+	case len(segs) == 3 && segs[0] == "advisories" && segs[2] == "exploited":
+		if st.advs[segs[1]] == nil {
+			return nil, 404, "unknown advisory"
+		}
+		cmd, err = parseExploited(segs[1], raw)
+	case len(segs) == 3 && segs[0] == "deployments" && (segs[2] == "scans" || segs[2] == "changes"):
+		if st.deps[segs[1]] == nil {
+			return nil, 404, "unknown deployment"
+		}
+		if segs[2] == "scans" {
+			cmd, err = parseScan(segs[1], raw)
+		} else {
+			cmd, err = parseChange(segs[1], raw)
+		}
+	default:
+		return nil, 404, "no such endpoint"
+	}
+	if err != nil {
+		return nil, 422, err.Error()
+	}
+	return cmd, 0, ""
+}
+
+// postRole names who may make each state-changing call (§5); "team" is any team.
+func postRole(path string) string {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	switch {
+	case len(segs) == 1 && (segs[0] == "tokens" || segs[0] == "plans"):
+		return callerOps
+	case len(segs) == 1 && (segs[0] == "releases" || segs[0] == "advisories" || segs[0] == "yanks"):
+		return callerFeed
+	case len(segs) == 1 && segs[0] == "freezes":
+		return "ops or team"
+	case len(segs) == 3 && segs[0] == "advisories" && segs[2] == "exploited":
+		return callerFeed
+	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "scans":
+		return callerScanner
+	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "changes":
+		return callerOps
+	}
+	return ""
+}
+
+func postAllowed(path, caller string) bool {
+	role := postRole(path)
+	if role == "ops or team" {
+		return caller == callerOps || strings.HasPrefix(caller, "team:")
+	}
+	return role != "" && caller == role
+}
+
+func writeJSON(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	w.Write(body)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	out, _ := json.Marshal(errBody(code, msg))
+	writeJSON(w, status, out)
+}
+
+func writeValue(w http.ResponseWriter, status int, v interface{}) {
+	out, _ := json.Marshal(v)
+	writeJSON(w, status, out)
+}
+
+const maxBody = 64 << 20
+
+func (srv *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	switch {
+	case path == "/health" && r.Method == http.MethodGet:
+		writeValue(w, 200, map[string]string{"status": "ok"})
+		return
+	case path == "/_test/reset" && r.Method == http.MethodPost:
+		srv.handleReset(w, r)
+		return
+	case path == "/_test/import" && r.Method == http.MethodPost:
+		srv.handleImport(w, r)
+		return
+	case path == "/_test/export" && r.Method == http.MethodGet:
+		srv.handleExport(w)
+		return
+	case path == "/dashboard" && r.Method == http.MethodGet:
+		serveDashboard(w)
+		return
+	}
+	switch r.Method {
+	case http.MethodPost:
+		if postRole(path) == "" {
+			writeError(w, 404, "not_found", "no such endpoint")
+			return
+		}
+		srv.handlePost(w, r)
+	case http.MethodGet:
+		srv.handleGet(w, r)
+	default:
+		writeError(w, 404, "not_found", "no such endpoint")
+	}
+}
+
+// caller authenticates the request; ok is false when a 401 was written.
+func (srv *Server) caller(w http.ResponseWriter, r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if strings.HasPrefix(h, "Bearer ") {
+		if c, found := srv.state.tokens[h[len("Bearer "):]]; found && h[len("Bearer "):] != "" {
+			return c, true
+		}
+	}
+	writeError(w, 401, "unauthenticated", "missing or unknown token")
+	return "", false
+}
+
+func validKey(k string) bool {
+	n := utf8.RuneCountInString(k)
+	return n >= 1 && n <= 200
+}
+
+func (srv *Server) handlePost(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	caller, ok := srv.caller(w, r)
+	if !ok {
+		return
+	}
+	path := r.URL.Path
+	if !postAllowed(path, caller) {
+		writeError(w, 403, "forbidden", "caller may not make this call")
+		return
+	}
+	cmd, status, msg := parseCommand(srv.state, caller, path, raw)
+	if cmd == nil {
+		code := "validation_failed"
+		if status == 404 {
+			code = "not_found"
+		}
+		writeError(w, status, code, msg)
+		return
+	}
+	if err != nil {
+		writeError(w, 422, "validation_failed", "unreadable body")
+		return
+	}
+	key := r.Header.Get("Idempotency-Key")
+	if _, present := r.Header["Idempotency-Key"]; !present || !validKey(key) {
+		writeError(w, 422, "validation_failed", "Idempotency-Key must be 1 to 200 characters")
+		return
+	}
+	status, resp, logged := srv.state.execute(caller, path, key, raw, cmd)
+	if logged {
+		e := Entry{Caller: caller, Path: path, Key: key, Body: compact(raw)}
+		if err := srv.store.append(e); err != nil {
+			log.Fatalf("journal write failed: %v", err)
+		}
+		srv.log = append(srv.log, e)
+	}
+	writeJSON(w, status, resp)
+}
+
+func compact(raw []byte) json.RawMessage {
+	out, _ := json.Marshal(json.RawMessage(raw))
+	return out
+}
+
+func (srv *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	segs := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	var allowTeam bool
+	switch {
+	case len(segs) == 2 && segs[0] == "deployments", len(segs) == 1 && segs[0] == "exposures":
+		allowTeam = true
+	case len(segs) == 2 && segs[0] == "advisories", len(segs) == 1 && segs[0] == "summary":
+	default:
+		writeError(w, 404, "not_found", "no such endpoint")
+		return
+	}
+	srv.mu.RLock()
+	defer srv.mu.RUnlock()
+	caller, ok := srv.caller(w, r)
+	if !ok {
+		return
+	}
+	team := ""
+	if strings.HasPrefix(caller, "team:") {
+		team = strings.TrimPrefix(caller, "team:")
+	}
+	if !(caller == callerOps || (allowTeam && team != "")) {
+		writeError(w, 403, "forbidden", "caller may not make this call")
+		return
+	}
+	st := srv.state
+	switch segs[0] {
+	case "deployments":
+		d := st.deps[segs[1]]
+		if d == nil || (team != "" && d.Team != team) {
+			writeError(w, 404, "not_found", "unknown deployment")
+			return
+		}
+		day, ok := st.asOf(w, r.URL.Query())
+		if !ok {
+			return
+		}
+		writeValue(w, 200, map[string]interface{}{"deployment": st.deploymentAtJSON(d, st.viewAt(day).deployment(d))})
+	case "advisories":
+		a := st.advs[segs[1]]
+		if a == nil {
+			writeError(w, 404, "not_found", "unknown advisory")
+			return
+		}
+		writeValue(w, 200, map[string]interface{}{"advisory": st.advisoryJSON(a)})
+	case "exposures":
+		srv.listExposures(w, r, team)
+	case "summary":
+		day, ok := st.asOf(w, r.URL.Query())
+		if !ok {
+			return
+		}
+		writeValue(w, 200, srv.summaryAt(day))
+	}
+}
+
+func (srv *Server) listExposures(w http.ResponseWriter, r *http.Request, team string) {
+	st := srv.state
+	q := r.URL.Query()
+	only := ""
+	if _, ok := q["deployment_id"]; ok {
+		only = q.Get("deployment_id")
+		d := st.deps[only]
+		if d == nil || (team != "" && d.Team != team) {
+			writeError(w, 404, "not_found", "unknown deployment")
+			return
+		}
+	}
+	limit := 100
+	if _, ok := q["limit"]; ok {
+		n, err := strconv.Atoi(q.Get("limit"))
+		if err != nil || n < 1 || n > 500 || !intPattern.MatchString(q.Get("limit")) {
+			writeError(w, 422, "validation_failed", "limit must be 1 to 500")
+			return
+		}
+		limit = n
+	}
+	afterDep, afterAdv, hasAfter := "", "", false
+	if _, ok := q["after"]; ok {
+		parts := strings.Split(q.Get("after"), "/")
+		if len(parts) != 2 || !idPattern.MatchString(parts[0]) || !idPattern.MatchString(parts[1]) {
+			writeError(w, 422, "validation_failed", "after must be <deployment_id>/<advisory_id>")
+			return
+		}
+		afterDep, afterAdv, hasAfter = parts[0], parts[1], true
+	}
+	day, ok := st.asOf(w, q)
+	if !ok {
+		return
+	}
+	eco := ""
+	if _, ok := q["ecosystem"]; ok {
+		eco = q.Get("ecosystem")
+		if !validEcosystem(eco) {
+			writeError(w, 422, "validation_failed", "unknown ecosystem")
+			return
+		}
+	}
+	view := st.viewAt(day)
+	exps, hasMore := view.page(func(d *Deployment) bool {
+		return (team == "" || d.Team == team) && (only == "" || d.ID == only)
+	}, func(a *Advisory) bool { return eco == "" || a.Pkg.Eco == eco }, afterDep, afterAdv, hasAfter, limit)
+	page := make([]exposureView, 0, len(exps))
+	for _, e := range exps {
+		page = append(page, view.exposureJSON(e))
+	}
+	writeValue(w, 200, map[string]interface{}{"exposures": page, "has_more": hasMore})
+}
+
+// asOf reads the optional as_of query parameter (stage 3): a day from the earliest
+// recorded day to the highest accepted day. Without it the day is the highest accepted day.
+// ok is false when a 422 was written.
+func (s *State) asOf(w http.ResponseWriter, q url.Values) (int64, bool) {
+	if _, present := q["as_of"]; !present {
+		return s.highestDay, true
+	}
+	text := q.Get("as_of")
+	day, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || !intPattern.MatchString(text) || day < s.asOfFloor || day > s.highestDay {
+		writeError(w, 422, "validation_failed", "as_of must be a recorded day up to the highest accepted day")
+		return 0, false
+	}
+	return day, true
+}
+
+// summaryAt is GET /summary as of the end of day. A day before the highest accepted one
+// can no longer change, so its summary is computed once.
+func (srv *Server) summaryAt(day int64) map[string]interface{} {
+	st := srv.state
+	if day == st.highestDay {
+		return st.viewAt(day).summary()
+	}
+	srv.memoMu.Lock()
+	defer srv.memoMu.Unlock()
+	if out, ok := srv.summaries[day]; ok {
+		return out
+	}
+	out := st.viewAt(day).summary()
+	srv.summaries[day] = out
+	return out
+}
+
+func (srv *Server) handleReset(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+	if err != nil {
+		writeError(w, 422, "validation_failed", "unreadable body")
+		return
+	}
+	b, err := parseReset(raw)
+	if err != nil {
+		writeError(w, 422, "validation_failed", err.Error())
+		return
+	}
+	srv.replace(w, newDoc(b.encode(), nil, nil, nil), newState(b))
+}
+
+func (srv *Server) handleImport(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, 422, "validation_failed", "unreadable body")
+		return
+	}
+	doc, err := parseDoc(raw)
+	if err != nil {
+		writeError(w, 422, "validation_failed", "not an export of this service: "+err.Error())
+		return
+	}
+	st, err := rebuild(doc.Base, doc.Stage1, doc.Stage2, doc.Log)
+	if err != nil {
+		writeError(w, 422, "validation_failed", "export does not replay: "+err.Error())
+		return
+	}
+	srv.replace(w, doc, st)
+}
+
+// replace durably installs a new snapshot and its state, then answers 204.
+func (srv *Server) replace(w http.ResponseWriter, doc *Doc, st *State) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if err := srv.store.rebase(doc); err != nil {
+		log.Fatalf("snapshot write failed: %v", err)
+	}
+	srv.state, srv.base, srv.stage1, srv.stage2 = st, doc.Base, doc.Stage1, doc.Stage2
+	srv.memoMu.Lock()
+	srv.summaries = map[int64]map[string]interface{}{}
+	srv.memoMu.Unlock()
+	srv.log = append([]Entry(nil), doc.Log...)
+	w.WriteHeader(204)
+}
+
+func (srv *Server) handleExport(w http.ResponseWriter) {
+	srv.mu.RLock()
+	doc := newDoc(srv.base, srv.stage1, srv.stage2, srv.log)
+	srv.mu.RUnlock()
+	writeValue(w, 200, doc)
+}
