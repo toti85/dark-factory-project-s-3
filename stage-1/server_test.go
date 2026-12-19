@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -282,5 +283,44 @@ func TestResetValidation(t *testing.T) {
 	}
 	if code, _ := h.do("GET", "/deployments/d1", "tok-ops", "", ""); code != http.StatusOK {
 		t.Fatal("a refused reset changed state")
+	}
+}
+
+func TestExposurePagination(t *testing.T) {
+	h := newFleet(t)
+	h.libz()
+	h.want(201)(h.post("tok-feed", "/advisories", `{"advisory_id":"A0","package":"libz",
+	  "ranges":[{"introduced":null,"fixed":null}],"severity":10,"likelihood":1,"day":0}`))
+	h.want(200)(h.post("tok-scan", "/deployments/d2/scans",
+		`{"day":0,"packages":[{"package":"libz","version":"1.0.0"}]}`))
+	// Open: d1/A0, d1/A1, d2/A0, d2/A1.
+	var got []string
+	after := ""
+	for {
+		path := "/exposures?limit=1"
+		if after != "" {
+			path += "&after=" + after
+		}
+		out := h.want(200)(h.do("GET", path, "tok-ops", "", ""))
+		for _, x := range out["exposures"].([]interface{}) {
+			e := x.(map[string]interface{})
+			after = e["deployment_id"].(string) + "/" + e["advisory_id"].(string)
+			got = append(got, after)
+		}
+		if !out["has_more"].(bool) {
+			break
+		}
+	}
+	if want := "d1/A0 d1/A1 d2/A0 d2/A1"; fmt.Sprint(got) != "["+want+"]" {
+		t.Fatalf("pages %v, want %s", got, want)
+	}
+	out := h.want(200)(h.do("GET", "/exposures?after=d1/ZZZ", "tok-ops", "", ""))
+	if n := len(out["exposures"].([]interface{})); n != 2 {
+		t.Fatalf("after d1/ZZZ: %d exposures", n)
+	}
+	for _, q := range []string{"limit=0", "limit=501", "limit=x", "after=d1", "after=d1/A1/x"} {
+		if code, _ := h.do("GET", "/exposures?"+q, "tok-ops", "", ""); code != 422 {
+			t.Errorf("%s: %d", q, code)
+		}
 	}
 }

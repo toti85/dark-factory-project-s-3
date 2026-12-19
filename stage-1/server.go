@@ -305,19 +305,11 @@ func (srv *Server) listExposures(w http.ResponseWriter, r *http.Request, team st
 		}
 		afterDep, afterAdv, hasAfter = parts[0], parts[1], true
 	}
-	all := st.openExposures(func(d *Deployment) bool {
+	exps, hasMore := st.exposurePage(func(d *Deployment) bool {
 		return (team == "" || d.Team == team) && (only == "" || d.ID == only)
-	})
-	page := make([]interface{}, 0, limit)
-	hasMore := false
-	for _, e := range all {
-		if hasAfter && (e.Dep < afterDep || (e.Dep == afterDep && e.Adv <= afterAdv)) {
-			continue
-		}
-		if len(page) == limit {
-			hasMore = true
-			break
-		}
+	}, afterDep, afterAdv, hasAfter, limit)
+	page := make([]exposureView, 0, len(exps))
+	for _, e := range exps {
 		page = append(page, st.exposureJSON(e))
 	}
 	writeValue(w, 200, map[string]interface{}{"exposures": page, "has_more": hasMore})

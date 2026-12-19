@@ -344,10 +344,22 @@ func deploymentJSON(d *Deployment) map[string]interface{} {
 		"criticality": d.Crit, "windows": d.Windows, "packages": pkgs, "last_scan_day": last}
 }
 
-func (s *State) exposureJSON(e *Exposure) map[string]interface{} {
+// exposureView is the exposure object of §9; a struct encodes much faster than a map for
+// pages of hundreds of rows.
+type exposureView struct {
+	Deployment string `json:"deployment_id"`
+	Advisory   string `json:"advisory_id"`
+	Package    string `json:"package"`
+	Version    string `json:"version"`
+	OpenedDay  int64  `json:"opened_day"`
+	FixBy      int64  `json:"fix_by"`
+	Exploited  bool   `json:"exploited"`
+	Overdue    bool   `json:"overdue"`
+}
+
+func (s *State) exposureJSON(e *Exposure) exposureView {
 	a := s.advs[e.Adv]
-	return map[string]interface{}{"deployment_id": e.Dep, "advisory_id": e.Adv,
-		"package": a.Pkg, "version": s.deps[e.Dep].Run[a.Pkg].String(),
-		"opened_day": e.Opened, "fix_by": e.FixBy, "exploited": a.Exploited != nil,
-		"overdue": s.highestDay > e.FixBy}
+	return exposureView{Deployment: e.Dep, Advisory: e.Adv, Package: a.Pkg,
+		Version: s.deps[e.Dep].Run[a.Pkg].String(), OpenedDay: e.Opened, FixBy: e.FixBy,
+		Exploited: a.Exploited != nil, Overdue: s.highestDay > e.FixBy}
 }

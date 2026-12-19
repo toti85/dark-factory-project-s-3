@@ -87,6 +87,7 @@ type State struct {
 	advsByPkg  map[string][]*Advisory
 	exposures  map[string]map[string]*Exposure // deployment -> advisory -> open exposure
 	plans      map[int64][]Upgrade
+	depOrder   []string // deployment ids in order; deployments are fixed by the reset
 	highestDay int64
 	idem       map[string]map[string]*Stored // caller -> key -> response
 }
@@ -112,6 +113,10 @@ func newState(base *ResetBody) *State {
 		s.deps[d.ID] = &Deployment{ID: d.ID, Team: d.Team, Crit: d.Crit,
 			Windows: append([]int64(nil), d.Windows...), Run: map[string]Version{}}
 	}
+	for id := range s.deps {
+		s.depOrder = append(s.depOrder, id)
+	}
+	sort.Strings(s.depOrder)
 	s.setToken(callerFeed, base.FeedToken)
 	s.setToken(callerScanner, base.ScannerToken)
 	s.setToken(callerOps, base.OpsToken)
@@ -212,22 +217,34 @@ func overdueFactor(e *Exposure, day int64) int64 {
 	return 1
 }
 
-// openExposures lists open exposures in (deployment_id, advisory_id) order, filtered.
-func (s *State) openExposures(keep func(d *Deployment) bool) []*Exposure {
-	var out []*Exposure
-	for depID, m := range s.exposures {
-		if !keep(s.deps[depID]) {
+// exposurePage returns up to limit open exposures in (deployment_id, advisory_id) order
+// that sort after (afterDep, afterAdv) when hasAfter, among deployments keep accepts. It
+// walks deployments in order and sorts only the deployments it reaches, so a page costs
+// O(deployments + page) rather than a sort of every open exposure.
+func (s *State) exposurePage(keep func(d *Deployment) bool, afterDep, afterAdv string, hasAfter bool, limit int) ([]*Exposure, bool) {
+	page := make([]*Exposure, 0, limit)
+	first := 0
+	if hasAfter {
+		first = sort.SearchStrings(s.depOrder, afterDep)
+	}
+	for _, depID := range s.depOrder[first:] {
+		m := s.exposures[depID]
+		if len(m) == 0 || !keep(s.deps[depID]) {
 			continue
 		}
-		for _, e := range m {
-			out = append(out, e)
+		advs := make([]string, 0, len(m))
+		for id := range m {
+			if !hasAfter || depID > afterDep || id > afterAdv {
+				advs = append(advs, id)
+			}
+		}
+		sort.Strings(advs)
+		for _, id := range advs {
+			if len(page) == limit {
+				return page, true
+			}
+			page = append(page, m[id])
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Dep != out[j].Dep {
-			return out[i].Dep < out[j].Dep
-		}
-		return out[i].Adv < out[j].Adv
-	})
-	return out
+	return page, false
 }

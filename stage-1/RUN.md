@@ -8,7 +8,7 @@ binary and runs the unit tests. The running service needs no network.
 From this folder:
 
 ```sh
-docker build -t exposure-stage-1 . && docker run -d --name exposure-stage-1 -e PORT=8080 -p 8080:8080 exposure-stage-1
+docker build -t exposure-stage-1 . && docker rm -f exposure-stage-1 2>/dev/null; docker run -d --name exposure-stage-1 -e PORT=8080 -p 8080:8080 exposure-stage-1
 ```
 
 The service is ready once `GET http://localhost:8080/health` returns `200`, which takes about
