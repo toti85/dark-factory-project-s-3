@@ -94,10 +94,15 @@ func TestLongQuarter(t *testing.T) {
 	st := time.Now()
 	code, doc := h.raw("GET", "/_test/export", "", "", "")
 	t.Logf("export %d: %d MB in %v", code, len(doc)>>20, time.Since(st))
+	doc = reserialise(t, doc) // as a client that parses the export and sends it back would
 	st = time.Now()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
 	stopProfile := profileCPU("/tmp/import.cpu")
 	code, body := h.raw("POST", "/_test/import", "", "", doc)
 	stopProfile()
+	runtime.ReadMemStats(&ms)
+	t.Logf("import allocated %d MiB in %d collections", (ms.TotalAlloc-before.TotalAlloc)>>20, ms.NumGC-before.NumGC)
 	t.Logf("import %d in %v %s", code, time.Since(st), body)
 	runtime.GC()
 	runtime.ReadMemStats(&ms)

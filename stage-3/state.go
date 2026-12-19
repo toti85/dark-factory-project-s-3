@@ -50,7 +50,7 @@ type DeploymentAt struct {
 	Windows  []int64
 	Run      runList
 	LastScan *int64
-	Open     []openRef // sorted by advisory id
+	Open     []openRef // in no particular order
 }
 
 // runList is what a deployment runs, in package order: a compact form for history.
@@ -111,24 +111,12 @@ func (s *State) settle() {
 	if len(s.unsettled) == 0 {
 		return
 	}
-	if len(s.advRank) != len(s.advList) { // rank advisories by id, to sort by number
-		order := make([]int32, len(s.advList))
-		for i := range order {
-			order[i] = int32(i)
-		}
-		sort.Slice(order, func(i, j int) bool { return s.advList[order[i]].ID < s.advList[order[j]].ID })
-		s.advRank = make([]int32, len(order))
-		for r, i := range order {
-			s.advRank[i] = int32(r)
-		}
-	}
 	for _, d := range s.unsettled {
 		m := s.exposures[d.ID]
 		open := make([]openRef, 0, len(m))
 		for _, e := range m {
 			open = append(open, openRef{adv: s.advs[e.Adv].Index, opened: e.Opened})
 		}
-		sort.Slice(open, func(i, j int) bool { return s.advRank[open[i].adv] < s.advRank[open[j].adv] })
 		d.History[len(d.History)-1].Open = open
 		d.unsettled = false
 	}
@@ -171,6 +159,7 @@ type Advisory struct {
 	Published int64
 	Exploited *int64
 	Index     int32 // position in State.advList
+	mark      int   // scratch for applyScan: the scan that last found it holding
 }
 
 func (a *Advisory) exploitedBy(day int64) bool { return a.Exploited != nil && *a.Exploited <= day }
@@ -238,12 +227,12 @@ type State struct {
 	releases   map[Pkg][]Release // sorted ascending; no two are the same version
 	advs       map[string]*Advisory
 	advsByPkg  map[Pkg][]*Advisory
-	exposures  map[string]map[string]*Exposure // deployment -> advisory -> open exposure
-	advList    []*Advisory                     // advisories in publication order
-	unsettled  []*Deployment                   // deployments whose latest entry awaits settle
-	contains   map[*versionKey]containsMemo    // see containing
-	byText     map[Pkg]map[string]int          // package -> release text -> position
-	advRank    []int32                         // advisory index -> rank by id (see settle)
+	exposures  map[string]map[string]Exposure // deployment -> advisory -> open exposure
+	advList    []*Advisory                    // advisories in publication order
+	unsettled  []*Deployment                  // deployments whose latest entry awaits settle
+	contains   map[*versionKey]containsMemo   // see containing
+	scanMark   int                            // see applyScan
+	byText     map[Pkg]map[string]int         // package -> release text -> position
 	plans      map[int64][]Upgrade
 	highestDay int64
 	idem       map[string]map[string]*Stored // caller -> key -> response
@@ -273,7 +262,7 @@ func newState(base *ResetBody) *State {
 		releases:  map[Pkg][]Release{},
 		advs:      map[string]*Advisory{},
 		advsByPkg: map[Pkg][]*Advisory{},
-		exposures: map[string]map[string]*Exposure{},
+		exposures: map[string]map[string]Exposure{},
 		contains:  map[*versionKey]containsMemo{},
 		byText:    map[Pkg]map[string]int{},
 		mode:      modeStage3,
@@ -355,10 +344,10 @@ func (s *State) release(p Pkg, v Version) *Release {
 func (s *State) openExposure(dep string, a *Advisory, day int64) {
 	m := s.exposures[dep]
 	if m == nil {
-		m = map[string]*Exposure{}
+		m = map[string]Exposure{}
 		s.exposures[dep] = m
 	}
-	e := &Exposure{Dep: dep, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
+	e := Exposure{Dep: dep, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
 	m[a.ID] = e
 }
 
@@ -387,16 +376,23 @@ func (s *State) applyScan(d *Deployment, run map[Pkg]Version, day int64) {
 	for p, v := range run {
 		holds = append(holds, s.containing(p, v)...)
 	}
-	old := s.exposures[d.ID]
-	now := make(map[string]*Exposure, len(holds))
+	m := s.exposures[d.ID]
+	if m == nil {
+		m = make(map[string]Exposure, len(holds))
+		s.exposures[d.ID] = m
+	}
+	s.scanMark++
 	for _, a := range holds {
-		if e := old[a.ID]; e != nil {
-			now[a.ID] = e // still holds: the same exposure
-		} else {
-			now[a.ID] = &Exposure{Dep: d.ID, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
+		a.mark = s.scanMark
+		if _, held := m[a.ID]; !held {
+			m[a.ID] = Exposure{Dep: d.ID, Adv: a.ID, Opened: day, FixBy: day + fixByDelta(a.Sev)}
+		} // an exposure that still holds stays the same exposure
+	}
+	for id := range m {
+		if s.advs[id].mark != s.scanMark {
+			delete(m, id)
 		}
 	}
-	s.exposures[d.ID] = now
 }
 
 // containing lists the advisories of p whose ranges contain v. Versions a scan reports

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -268,6 +269,18 @@ func TestExportImport(t *testing.T) {
 	if len(exposures(other.restart(), "tok-ops")) != 1 {
 		t.Fatal("import not durable")
 	}
+	// A client that parses the export and writes it again, indented and with keys in
+	// another order, sends the same document.
+	again := start(t, t.TempDir())
+	if code, out := again.do("POST", "/_test/import", "", "", reserialise(t, doc)); code != 204 {
+		t.Fatalf("re-serialised export: %d %v", code, out)
+	}
+	if code, _ := again.do("POST", "/releases", "tok-feed", "k1", `{"package":"libz","day":0,"version":"1.0.0"}`); code != 201 {
+		t.Fatalf("stored response lost after a re-serialised import: %d", code)
+	}
+	if code, _ := again.do("POST", "/_test/import", "", "", reserialise(t, string(tampered))); code != 422 {
+		t.Fatal("tampered, re-serialised document accepted")
+	}
 }
 
 func TestResetValidation(t *testing.T) {
@@ -323,4 +336,21 @@ func TestExposurePagination(t *testing.T) {
 			t.Errorf("%s: %d", q, code)
 		}
 	}
+}
+
+// reserialise parses a JSON document and writes it again indented, with object keys in
+// sorted order (Go writes map keys sorted, which reorders them against the original).
+func reserialise(t *testing.T, doc string) string {
+	t.Helper()
+	var v interface{}
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.MarshalIndent(v, "", "   ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
 }

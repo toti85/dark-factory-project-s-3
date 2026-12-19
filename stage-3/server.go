@@ -58,23 +58,42 @@ func (srv *Server) install(doc *Doc, log []Entry, st *State) {
 	srv.base, _ = json.Marshal(doc.Base)
 	srv.stage1, _ = json.Marshal(nonNil(doc.Stage1))
 	srv.stage2, _ = json.Marshal(nonNil(doc.Stage2))
-	srv.sum = docHash(doc.Base, doc.Stage1, doc.Stage2)
 	srv.log = nil
-	for i, e := range log {
-		if i < len(doc.lines) {
-			srv.appendLog(doc.lines[i]) // worked out when the document was read
-		} else {
-			srv.appendLog(entryLine(e))
+	from := 0
+	if doc.sum != nil && len(doc.lines) == len(doc.Log) {
+		// Worked out when the document was read.
+		srv.sum, from = doc.sum, len(doc.Log)
+		size := len(doc.lines)
+		for _, l := range doc.lines {
+			size += len(l)
 		}
+		srv.log = make([]byte, 0, size)
+		for i, l := range doc.lines {
+			if i > 0 {
+				srv.log = append(srv.log, ',')
+			}
+			srv.log = append(srv.log, l...)
+		}
+		doc.lines, doc.sum = nil, nil // the server's hash runs on from here
+	} else {
+		srv.sum = docHash(doc.Base, doc.Stage1, doc.Stage2)
+	}
+	for _, e := range log[from:] {
+		srv.appendLog(entryLine(e), e)
 	}
 }
 
-func (srv *Server) appendLog(line []byte) {
+// appendLog adds a journal entry, as line, to the export and its checksum.
+func (srv *Server) appendLog(line []byte, e Entry) {
 	if len(srv.log) > 0 {
 		srv.log = append(srv.log, ',')
 	}
 	srv.log = append(srv.log, line...)
-	addLine(srv.sum, line)
+	if e.Body == nil {
+		addLine(srv.sum, line) // already canonical
+	} else {
+		addLine(srv.sum, hashLine(e))
+	}
 }
 
 // rebuild replays the commands of a stage-1 service, of a stage-2 service, then this
@@ -359,7 +378,7 @@ func (srv *Server) handlePost(w *pending, r *http.Request) {
 		if _, err := srv.store.write(line); err != nil {
 			log.Fatalf("journal write failed: %v", err)
 		}
-		srv.appendLog(line)
+		srv.appendLog(line, e)
 	}
 	writeJSON(w, status, resp)
 }
@@ -539,23 +558,39 @@ func (srv *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 422, "validation_failed", "not an export of this service: "+err.Error())
 		return
 	}
+	if doc.converted {
+		raw, _ = json.Marshal(doc) // an earlier service's export, kept in this format
+	}
+	// The document is ours. Replace the state under the write lock, letting go of the old
+	// one first: a large rebuild then has the memory, and the collector less to trace.
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	srv.state, srv.log = nil, nil
 	st, err := rebuild(doc.Base, doc.Stage1, doc.Stage2, doc.Log)
 	if err != nil {
+		srv.restore() // what is on disk is everything acknowledged
 		writeError(w, 422, "validation_failed", "export does not replay: "+err.Error())
 		return
 	}
-	if isEarlierFormat(raw) {
-		raw, _ = json.Marshal(doc) // an earlier service's export, kept in this format
+	if err := srv.store.rebase(raw); err != nil {
+		log.Fatalf("snapshot write failed: %v", err)
 	}
-	srv.replace(w, raw, doc, st)
+	raw = nil
+	srv.installFresh(doc, st)
+	w.WriteHeader(204)
 }
 
-// isEarlierFormat reports whether raw is an earlier service's export (converted by parseDoc).
-func isEarlierFormat(raw []byte) bool {
-	var probe struct {
-		Format string `json:"format"`
+// restore rebuilds the state from the data directory.
+func (srv *Server) restore() {
+	doc, journal, err := srv.store.readBack()
+	if err == nil {
+		var st *State
+		if st, err = rebuild(doc.Base, doc.Stage1, doc.Stage2, append(doc.Log, journal...)); err == nil {
+			srv.install(doc, append(doc.Log, journal...), st)
+			return
+		}
 	}
-	return json.Unmarshal(raw, &probe) != nil || probe.Format != exportFormat
+	log.Fatalf("cannot restore the state from disk: %v", err)
 }
 
 // replace durably installs a new snapshot (raw, the export document doc) and its state,
@@ -566,11 +601,18 @@ func (srv *Server) replace(w http.ResponseWriter, raw []byte, doc *Doc, st *Stat
 	if err := srv.store.rebase(raw); err != nil {
 		log.Fatalf("snapshot write failed: %v", err)
 	}
+	srv.installFresh(doc, st)
+	w.WriteHeader(204)
+}
+
+// installFresh installs a state that replaces everything, then gives memory the old one
+// held back to the system once the answer is on its way.
+func (srv *Server) installFresh(doc *Doc, st *State) {
 	srv.install(doc, doc.Log, st)
 	srv.memoMu.Lock()
 	srv.summaries = map[int64]map[string]interface{}{}
 	srv.memoMu.Unlock()
-	w.WriteHeader(204)
+	go debug.FreeOSMemory()
 }
 
 // handleExport writes the export document from the parts kept for it, so its cost is

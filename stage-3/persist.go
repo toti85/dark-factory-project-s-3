@@ -37,20 +37,22 @@ type Entry struct {
 	Key    string          `json:"k"`
 	Body   json.RawMessage `json:"b,omitempty"`
 	Scan   string          `json:"s,omitempty"` // a scan, compactly (see encodeScan), in place of Body
-	Plan   json.RawMessage `json:"r,omitempty"` // the upgrades a stage-3 plan made
+	Plan   []planRecord    `json:"r,omitempty"` // the upgrades a stage-3 plan made
 	Digest string          `json:"h,omitempty"` // hex sha256 of the canonical body
 }
 
 // Doc is the export document (§13) and the snapshot content: a reset base, then the
 // commands run by a stage-1 service, by a stage-2 service, and by this one.
 type Doc struct {
-	Format   string          `json:"format"`
-	Base     json.RawMessage `json:"base"`
-	Stage1   []Entry         `json:"stage1"`
-	Stage2   []Entry         `json:"stage2"`
-	Log      []Entry         `json:"log"`
-	Checksum string          `json:"checksum"`
-	lines    [][]byte        // each Log entry's line, when parsed
+	Format    string          `json:"format"`
+	Base      json.RawMessage `json:"base"`
+	Stage1    []Entry         `json:"stage1"`
+	Stage2    []Entry         `json:"stage2"`
+	Log       []Entry         `json:"log"`
+	Checksum  string          `json:"checksum"`
+	lines     [][]byte        // each Log entry's line, when parsed
+	converted bool            // read from an earlier service's export
+	sum       hash.Hash       // the checksum's running hash after Log, when parsed
 }
 
 // stage2Doc and stage1Doc are the export documents of the earlier services.
@@ -84,16 +86,24 @@ func sha(v interface{}) string {
 
 // docHash starts the checksum of an export document: the format, the base and the
 // imported earlier logs, each on its own line; every log entry's line then follows
-// (addLine). The service keeps the hash running as entries are journaled, so an export
-// needs no pass over the log.
+// (addLine). Everything hashed is in canonical form (hashLine), so a document that was
+// parsed and written again, with other whitespace or key order, keeps its checksum. The
+// service keeps the hash running as entries are journaled, so an export needs no pass
+// over the log.
 func docHash(base json.RawMessage, s1, s2 []Entry) hash.Hash {
 	h := sha256.New()
-	base, _ = json.Marshal(base) // compact: the checksum does not depend on whitespace
-	j1, _ := json.Marshal(nonNil(s1))
-	j2, _ := json.Marshal(nonNil(s2))
-	for _, part := range [][]byte{[]byte(exportFormat), base, j1, j2} {
-		h.Write(part)
-		h.Write([]byte{'\n'})
+	canon, _ := canonical(base)
+	addLine(h, []byte(exportFormat))
+	addLine(h, []byte(canon))
+	for _, part := range [][]Entry{s1, s2} {
+		list := []byte{'['}
+		for i, e := range part {
+			if i > 0 {
+				list = append(list, ',')
+			}
+			list = append(list, hashLine(e)...)
+		}
+		addLine(h, append(list, ']'))
 	}
 	return h
 }
@@ -103,25 +113,40 @@ func addLine(h hash.Hash, line []byte) {
 	h.Write([]byte{'\n'})
 }
 
+// entryLine is a journal entry as written to the journal and the export.
 func entryLine(e Entry) []byte {
 	line, _ := json.Marshal(e)
 	return line
 }
 
+// hashLine is a journal entry in canonical form, as the checksum takes it.
+func hashLine(e Entry) []byte {
+	if e.Body != nil {
+		canon, _ := canonical(e.Body)
+		e.Body = json.RawMessage(canon)
+	}
+	return entryLine(e)
+}
+
 func docChecksum(base json.RawMessage, s1, s2, log []Entry) string {
-	sum, _ := docChecksumLines(base, s1, s2, log)
+	sum, _, _ := docChecksumLines(base, s1, s2, log)
 	return sum
 }
 
-// docChecksumLines is docChecksum, also returning each log entry's line.
-func docChecksumLines(base json.RawMessage, s1, s2, log []Entry) (string, [][]byte) {
+// docChecksumLines is docChecksum, also returning each log entry's line and the running
+// hash after the last, so a reader of the document need not work them out again.
+func docChecksumLines(base json.RawMessage, s1, s2, log []Entry) (string, [][]byte, hash.Hash) {
 	h := docHash(base, s1, s2)
 	lines := make([][]byte, len(log))
 	for i, e := range log {
 		lines[i] = entryLine(e)
-		addLine(h, lines[i])
+		if e.Body == nil {
+			addLine(h, lines[i]) // already canonical
+		} else {
+			addLine(h, hashLine(e))
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), lines
+	return hex.EncodeToString(h.Sum(nil)), lines, h
 }
 
 // stage2Checksum and stage1Checksum are the earlier services' document checksums.
@@ -176,11 +201,11 @@ func parseDoc(raw []byte) (*Doc, error) {
 		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Stage1 == nil || d.Stage2 == nil || d.Log == nil {
 			return nil, errNotOurs
 		}
-		sum, lines := docChecksumLines(d.Base, d.Stage1, d.Stage2, d.Log)
+		sum, lines, running := docChecksumLines(d.Base, d.Stage1, d.Stage2, d.Log)
 		if d.Checksum != sum {
 			return nil, errNotOurs
 		}
-		d.lines = lines
+		d.lines, d.sum = lines, running
 		return &d, nil
 	case stage2Format:
 		var d stage2Doc
@@ -188,13 +213,17 @@ func parseDoc(raw []byte) (*Doc, error) {
 			d.Checksum != stage2Checksum(d.Base, d.Legacy, d.Log) {
 			return nil, errNotOurs
 		}
-		return newDoc(d.Base, d.Legacy, d.Log, nil), nil
+		doc := newDoc(d.Base, d.Legacy, d.Log, nil)
+		doc.converted = true
+		return doc, nil
 	case stage1Format:
 		var d stage1Doc
 		if decodeStrict(raw, &d) != nil || d.Base == nil || d.Log == nil || d.Checksum != stage1Checksum(d.Base, d.Log) {
 			return nil, errNotOurs
 		}
-		return newDoc(d.Base, d.Log, nil, nil), nil
+		doc := newDoc(d.Base, d.Log, nil, nil)
+		doc.converted = true
+		return doc, nil
 	}
 	return nil, errNotOurs
 }
@@ -226,26 +255,67 @@ func openStore(dir string) (*Store, *Doc, []Entry, error) {
 	}
 	st := &Store{dir: dir}
 	st.synced = sync.NewCond(&st.mu)
-	var doc *Doc
-	raw, err := os.ReadFile(st.snapshotPath())
-	switch {
-	case err == nil:
-		var sf snapshotFile
-		if err := json.Unmarshal(raw, &sf); err != nil {
-			return nil, nil, nil, fmt.Errorf("snapshot unreadable: %v", err)
-		}
-		if doc, err = parseDoc(sf.Doc); err != nil {
-			return nil, nil, nil, fmt.Errorf("snapshot unreadable: %v", err)
-		}
-		st.gen = sf.Gen
-	case !os.IsNotExist(err):
+	doc, gen, err := st.readSnapshot()
+	if err != nil {
 		return nil, nil, nil, err
 	}
+	st.gen = gen
 	entries, err := st.openJournal()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	return st, doc, entries, nil
+}
+
+// readSnapshot reads the snapshot: the export document and its generation. With no
+// snapshot yet the document is nil.
+func (st *Store) readSnapshot() (*Doc, int64, error) {
+	raw, err := os.ReadFile(st.snapshotPath())
+	if os.IsNotExist(err) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var sf snapshotFile
+	if err := json.Unmarshal(raw, &sf); err != nil {
+		return nil, 0, fmt.Errorf("snapshot unreadable: %v", err)
+	}
+	doc, err := parseDoc(sf.Doc)
+	if err != nil {
+		return nil, 0, fmt.Errorf("snapshot unreadable: %v", err)
+	}
+	return doc, sf.Gen, nil
+}
+
+// readBack reads the snapshot and the journal written since, as they are on disk.
+func (st *Store) readBack() (*Doc, []Entry, error) {
+	doc, _, err := st.readSnapshot()
+	if err != nil {
+		return nil, nil, err
+	}
+	if doc == nil {
+		doc = newDoc(json.RawMessage("null"), nil, nil, nil)
+	}
+	f, err := os.Open(st.journalPath(st.gen))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	var entries []Entry
+	r := bufio.NewReaderSize(f, 1<<20)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			break
+		}
+		var e Entry
+		if json.Unmarshal(line, &e) != nil {
+			break
+		}
+		entries = append(entries, e)
+	}
+	return doc, entries, nil
 }
 
 func (st *Store) snapshotPath() string { return filepath.Join(st.dir, "snapshot.json") }

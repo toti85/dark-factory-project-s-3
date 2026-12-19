@@ -62,7 +62,8 @@ func (v *fleetView) open(depID string) []*Exposure {
 	var out []*Exposure
 	if v.current {
 		for _, e := range v.s.exposures[depID] {
-			out = append(out, e)
+			e := e
+			out = append(out, &e)
 		}
 		return out
 	}

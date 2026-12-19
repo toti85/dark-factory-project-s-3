@@ -282,18 +282,18 @@ func sortedPkgs(m map[Pkg]Version) []Pkg {
 }
 
 func (c *scanCmd) apply(s *State) (int, interface{}) {
-	run := make(map[Pkg]Version, len(c.run))
-	for p, v := range c.run {
+	run := c.run // the command's own map becomes what the deployment runs
+	for p, v := range run {
 		rel := s.releaseNamed(p, v.Text)
 		if rel == nil {
 			if v.versionKey == nil { // a journaled scan, read without parsing (decodeScan)
 				v, _ = parseVersion(p.Eco, v.Text)
-				c.run[p] = v
+				run[p] = v
 			}
 			rel = s.release(p, v)
 		}
 		if rel == nil {
-			return 409, s.unknownRelease(c.run)
+			return 409, s.unknownRelease(run)
 		}
 		// Keep the text the scan wrote but share the release's parsed key, so a quarter
 		// of rescans does not hold a parsed copy of every version it reported.
@@ -502,20 +502,15 @@ type planRecord struct {
 	Version string `json:"v"`
 }
 
-func encodePlan(ups []Upgrade) json.RawMessage {
+func encodePlan(ups []Upgrade) []planRecord {
 	recs := make([]planRecord, 0, len(ups))
 	for _, u := range ups {
 		recs = append(recs, planRecord{u.Dep, u.Pkg.Eco, u.Pkg.Name, u.Version.Text})
 	}
-	out, _ := json.Marshal(recs)
-	return out
+	return recs
 }
 
-func decodePlan(raw json.RawMessage) ([]Upgrade, bool) {
-	var recs []planRecord
-	if json.Unmarshal(raw, &recs) != nil {
-		return nil, false
-	}
+func decodePlan(recs []planRecord) ([]Upgrade, bool) {
 	ups := make([]Upgrade, 0, len(recs))
 	for _, r := range recs {
 		v, ok := parseVersion(r.Eco, r.Version)

@@ -30,7 +30,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	open := s.exposures[d.ID]
 	closable := 0
 	for _, a := range s.advsByPkg[p] {
-		if open[a.ID] != nil {
+		if _, isOpen := open[a.ID]; isOpen {
 			closable++
 		}
 	}
@@ -49,9 +49,9 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 	var closedAll int64
 	for ai, a := range s.advsByPkg[p] {
 		var w int64
-		e := open[a.ID]
-		if e != nil {
-			w = s.weight(e, day)
+		e, isOpen := open[a.ID]
+		if isOpen {
+			w = s.weight(&e, day)
 			closedAll += w
 		} else {
 			w = newWeight(d, a, day) // a new exposure is never overdue on its opening day
@@ -66,7 +66,7 @@ func (s *State) scorePair(d *Deployment, p Pkg, day int64, ivs [][][2]int) (pair
 			}
 			scoreDiff[lo] -= w
 			scoreDiff[hi] += w
-			if e != nil {
+			if isOpen {
 				stillDiff[lo]++
 				stillDiff[hi]--
 			}

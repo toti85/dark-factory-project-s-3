@@ -422,7 +422,7 @@ func (b *phaseB) push(i int) {
 
 func (b *phaseB) hasOpenExposure(d *Deployment, x Pkg) bool {
 	for _, a := range b.s.advsByPkg[x] {
-		if b.s.exposures[d.ID][a.ID] != nil {
+		if _, open := b.s.exposures[d.ID][a.ID]; open {
 			return true
 		}
 	}
@@ -533,7 +533,7 @@ func (b *phaseB) candidates(c *depCtx, p int, accept func(i int) bool) []int {
 func (b *phaseB) closesOpen(d *Deployment, x, i int) bool {
 	v := b.rules.release(x, i).V
 	for _, a := range b.s.advsByPkg[b.rules.pkgs[x]] {
-		if b.s.exposures[d.ID][a.ID] != nil && !rangesContain(a.Ranges, v) {
+		if _, open := b.s.exposures[d.ID][a.ID]; open && !rangesContain(a.Ranges, v) {
 			return true
 		}
 	}

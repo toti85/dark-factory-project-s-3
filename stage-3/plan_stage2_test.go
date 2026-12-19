@@ -96,7 +96,7 @@ func closesFor(s *State, d *Deployment, p Pkg, u Release) bool {
 		return false
 	}
 	for _, a := range s.advsByPkg[p] {
-		if s.exposures[d.ID][a.ID] != nil && !rangesContain(a.Ranges, u.V) {
+		if _, open := s.exposures[d.ID][a.ID]; open && !rangesContain(a.Ranges, u.V) {
 			return true
 		}
 	}
